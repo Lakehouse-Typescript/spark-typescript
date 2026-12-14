@@ -758,13 +758,25 @@ export class SparkContext {
       }
       const directory = join(base, `rdd-${rdd.id}-${randomUUID()}`);
       this.#checkpointing.add(rdd.id);
+      const pendingWrites = new Set<Promise<void>>();
       try {
         await mkdir(base, { recursive: true });
         await mkdir(directory);
         await this.runJob(
           rdd,
-          (taskContext, values) =>
-            rdd._writeCheckpointPartition(directory, taskContext, values),
+          async (taskContext, values) => {
+            const write = rdd._writeCheckpointPartition(
+              directory,
+              taskContext,
+              values,
+            );
+            pendingWrites.add(write);
+            try {
+              await write;
+            } finally {
+              pendingWrites.delete(write);
+            }
+          },
           undefined,
           { signal },
         );
@@ -772,6 +784,7 @@ export class SparkContext {
         await writeFile(join(directory, '_SUCCESS'), '', { flag: 'wx' });
         rdd._markCheckpointed(directory);
       } catch (error) {
+        await Promise.allSettled(pendingWrites);
         await rm(directory, { recursive: true, force: true });
         throw error;
       } finally {
