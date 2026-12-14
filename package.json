@@ -1,0 +1,69 @@
+{
+  "name": "spark-typescript",
+  "version": "0.1.0",
+  "description": "A TypeScript runtime for partitioned RDD pipelines inspired by Apache Spark.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lakehouse-Typescript/spark-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/spark-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/spark-typescript/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./sql": {
+      "types": "./dist/sql.d.ts",
+      "default": "./dist/sql.js"
+    },
+    "./connect": {
+      "types": "./dist/connect.d.ts",
+      "default": "./dist/connect.js"
+    },
+    "./thrift": {
+      "types": "./dist/thrift.d.ts",
+      "default": "./dist/thrift.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck:api": "npm run build && tsc -p tsconfig.type-tests.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:package": "npm run build && node scripts/test-package.mjs",
+    "check": "npm run typecheck && npm run typecheck:api && npm test && npm run test:package",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "spark-sql": ">=0.2.0"
+  },
+  "peerDependenciesMeta": {
+    "spark-sql": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "spark-sql": "0.2.0",
+    "typescript": "5.9.3"
+  }
+}

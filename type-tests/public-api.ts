@@ -1,0 +1,190 @@
+import type { Column, SqlRow } from 'spark-sql';
+import {
+  Broadcast,
+  DoubleAccumulator,
+  PairRDD,
+  RDD,
+  SparkConf,
+  SparkContext,
+  SparkWorkerServer,
+  LongAccumulator,
+  none,
+  some,
+  type Option,
+  type PipeTextEncoding,
+  TaskContext,
+} from 'spark-typescript';
+import { DataFrame, SparkSession } from 'spark-typescript/sql';
+import { SparkSession as ConnectSparkSession } from 'spark-typescript/connect';
+import { connectSparkThrift } from 'spark-typescript/thrift';
+import type { SparkWorkerServerOptions } from 'spark-typescript/worker';
+
+const context = new SparkContext(
+  new SparkConf().setAppName('api-types').setMaster('local[2]'),
+);
+const remoteContext = new SparkContext(
+  new SparkConf({
+    master: 'remote',
+    executorUrls: ['http://localhost:7077'],
+    executorToken: 'this-is-a-long-test-token',
+  }),
+);
+const remoteTask = remoteContext.task((value: number) => value * 2);
+const workerStart: Promise<SparkWorkerServer> = SparkWorkerServer.start({
+  host: '127.0.0.1',
+  port: 7077,
+  authToken: 'this-is-a-long-test-token',
+});
+const workerOptions: SparkWorkerServerOptions = {
+  host: '0.0.0.0',
+  advertisedHost: 'executor.example',
+  authToken: 'this-is-a-long-test-token',
+};
+const accumulator: LongAccumulator = context.longAccumulator('total');
+const doubleAccumulator: DoubleAccumulator = context.doubleAccumulator('average');
+accumulator.add(1n);
+doubleAccumulator.add(1.5);
+const accumulated: bigint = accumulator.value();
+const average: number = doubleAccumulator.avg();
+const broadcast: Broadcast<readonly number[]> = context.broadcast([1, 2, 3]);
+const broadcastValue: readonly number[] = broadcast.value;
+// @ts-expect-error Broadcast instances are created by SparkContext.
+new Broadcast(0, [1, 2, 3], () => undefined);
+const numbers: RDD<number> = context.parallelize([1, 2, 3]);
+const initialPairs: PairRDD<string, number> = context.parallelizePairs([
+  ['one', 1],
+  ['two', 2],
+]);
+const unionedNumbers: RDD<number> = context.union([
+  numbers,
+  context.emptyRDD<number>(),
+]);
+// @ts-expect-error RDD instances are created by SparkContext.
+new RDD<number>();
+// @ts-expect-error Pair RDD instances are created by SparkContext.
+new PairRDD<string, number>();
+// @ts-expect-error TaskContext instances are created by Spark tasks.
+new TaskContext();
+const emptyNumbers: RDD<never> = context.emptyRDD();
+const defaultMinPartitions: number = context.defaultMinPartitions;
+const rangedNumbers: RDD<number> = context.range(0, 100, 2, 4);
+const rangedBigInts: RDD<bigint> = context.range(0n, 100n, 2n, 4);
+const namedNumbers: RDD<number> = numbers.setName('numbers');
+numbers.checkpoint();
+const isNumbersCheckpointed: boolean = numbers.isCheckpointed();
+const numbersCheckpointFile: string | null = numbers.getCheckpointFile();
+context.setCheckpointDir('/tmp/spark-checkpoints');
+const checkpointDirectory: string | null = context.getCheckpointDir();
+const pairs: PairRDD<string, bigint> = numbers.mapToPair((value) => [
+  String(value),
+  BigInt(value),
+]);
+const keyedNumbers: PairRDD<number, number> = numbers.keyBy(async (value) =>
+  value % 2,
+);
+const pipedNumbers: RDD<string> = numbers.pipe(
+  ['node', '-e', 'process.stdin.pipe(process.stdout)'],
+);
+const pipeEncoding: PipeTextEncoding = 'utf-8';
+const partitionZipped: RDD<string> = numbers.zipPartitions(
+  context.parallelize(['one', 'two', 'three']),
+  (left, right) => {
+    void left;
+    void right;
+    return ['zipped'];
+  },
+);
+const reduced: PairRDD<string, bigint> = pairs.reduceByKey((left, right) => left + right);
+const sampledPairs: PairRDD<string, bigint> = pairs.sampleByKey(
+  false,
+  new Map([['one', 0.5]]),
+  7,
+);
+const exactlySampledPairs: PairRDD<string, bigint> = pairs.sampleByKeyExact(
+  false,
+  new Map([['one', 0.5]]),
+  7,
+);
+const joinedPairs: PairRDD<string, readonly [bigint, Option<string>]> =
+  pairs.leftOuterJoin(context.parallelizePairs([['one', 'value']]));
+const presentText: Option<string> = some('present');
+const absentText: Option<string> = none;
+const count: Promise<bigint> = reduced.count();
+const partitionRows: Promise<number[][]> = numbers.collectPartitions();
+const treeTotal: Promise<number> = numbers.treeAggregate(
+  0,
+  async (total, value) => total + value,
+  (left, right) => left + right,
+);
+const treeReduced: Promise<number> = numbers.treeReduce(
+  (left, right) => left + right,
+  3,
+);
+const foreach: Promise<void> = numbers.foreach(async (value) => {
+  void value;
+});
+const foreachPartition: Promise<void> = numbers.foreachPartition(async (values) => {
+  for await (const value of values) void value;
+});
+const sample: Promise<number[]> = numbers.takeSample(false, 2, 7);
+const rows: Promise<readonly (readonly [string, bigint])[]> = reduced.collect();
+const taskPartition: number = TaskContext.get().partitionId;
+const plan = context.plan(reduced);
+const stages = plan.stages.map((stage) => stage.kind);
+const sqlRows: RDD<SqlRow> = context.parallelize([[1, 'one']]);
+const schema: readonly Column[] = [
+  { name: 'id', type: 'integer' },
+  { name: 'label', type: 'string' },
+];
+const session = SparkSession.builder()
+  .appName('api-types')
+  .master('local[2]')
+  .config('spark.default.parallelism', 2)
+  .getOrCreate();
+const dataFrame: DataFrame = session.createDataFrame(sqlRows, schema, 'items');
+const selected: Promise<SqlRow[]> = dataFrame
+  .where('id > 0')
+  .select('label')
+  .collect();
+const remoteSession: ConnectSparkSession = ConnectSparkSession.builder()
+  .config('spark.connect.url', 'sc://localhost:15002')
+  .getOrCreate();
+const thriftConnection = connectSparkThrift({ host: 'localhost', port: 10000 });
+
+void count;
+void remoteTask;
+void workerStart;
+void workerOptions;
+void partitionRows;
+void initialPairs;
+void unionedNumbers;
+void presentText;
+void absentText;
+void namedNumbers;
+void emptyNumbers;
+void defaultMinPartitions;
+void rangedNumbers;
+void rangedBigInts;
+void isNumbersCheckpointed;
+void numbersCheckpointFile;
+void checkpointDirectory;
+void treeTotal;
+void treeReduced;
+void foreach;
+void foreachPartition;
+void sample;
+void accumulated;
+void average;
+void broadcastValue;
+void rows;
+void sampledPairs;
+void exactlySampledPairs;
+void keyedNumbers;
+void pipedNumbers;
+void pipeEncoding;
+void partitionZipped;
+void taskPartition;
+void stages;
+void selected;
+void remoteSession;
+void thriftConnection;
