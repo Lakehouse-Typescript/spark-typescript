@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Lakehouse-Typescript/spark-typescript.git"
+    "url": "git+https://github.com/Lakehouse-Typescript/spark-typescript.git"
   },
   "homepage": "https://github.com/Lakehouse-Typescript/spark-typescript#readme",
   "bugs": {
