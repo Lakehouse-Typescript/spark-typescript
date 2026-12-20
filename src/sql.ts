@@ -6,6 +6,7 @@ import type {
   ColumnBatch,
   QueryExecutionOptions,
   QueryStream,
+  SqlSessionOptions,
   SqlRow,
   SqlValue,
   TableProvider,
@@ -22,11 +23,12 @@ export class SparkSession {
   static #active: SparkSession | undefined;
 
   readonly sparkContext: SparkContext;
-  readonly #sqlSession = new SqlSession();
+  readonly #sqlSession: SqlSession;
   #nextDataFrameTable = 0;
 
-  constructor(sparkContext = new SparkContext()) {
+  constructor(sparkContext = new SparkContext(), sqlOptions: SqlSessionOptions = {}) {
     this.sparkContext = sparkContext;
+    this.#sqlSession = new SqlSession(sqlOptions);
   }
 
   static builder(): SparkSessionBuilder {
@@ -43,6 +45,13 @@ export class SparkSession {
     this._assertActive();
     if (query.trim().length === 0) throw invalidArgument('SQL query must not be empty');
     return new DataFrame(this, query, options);
+  }
+
+  /** Registers a SQL table provider for queries in this session. */
+  registerTable(name: string, provider: TableProvider): this {
+    this._assertActive();
+    this.#sqlSession.register(name, provider);
+    return this;
   }
 
   createDataFrame(
@@ -131,6 +140,15 @@ export class SparkSession {
 /** Configures a SparkSession before creating it. */
 export class SparkSessionBuilder {
   readonly #conf = new SparkConf();
+  #sqlOptions: SqlSessionOptions = {};
+
+  sqlOptions(options: SqlSessionOptions): this {
+    this.#sqlOptions = {
+      ...options,
+      ...(options.limits !== undefined && { limits: { ...options.limits } }),
+    };
+    return this;
+  }
 
   appName(name: string): this {
     this.#conf.setAppName(name);
@@ -164,7 +182,7 @@ export class SparkSessionBuilder {
   getOrCreate(): SparkSession {
     const active = SparkSession.getActiveSession();
     if (active !== undefined) return active;
-    const session = new SparkSession(new SparkContext(this.#conf));
+    const session = new SparkSession(new SparkContext(this.#conf), this.#sqlOptions);
     SparkSession.activate(session);
     return session;
   }
@@ -220,7 +238,7 @@ export class DataFrame {
   }
 
   groupBy(...expressions: readonly string[]): GroupedDataFrame {
-    validateExpressions('groupBy', expressions);
+    for (const expression of expressions) validateExpression('groupBy', expression);
     return new GroupedDataFrame(this, expressions);
   }
 
@@ -294,15 +312,19 @@ export class DataFrame {
         ? text
         : `${text.slice(0, Math.max(0, truncate - 3))}...`;
     };
-    const widths = columns.map((column, index) => Math.max(
-      display(column.name).length,
-      ...rows.map((row) => display(row[index]).length),
-    ));
+    const widths = columns.map((column) => display(column.name).length);
+    for (const row of rows) {
+      for (let index = 0; index < widths.length; index += 1) {
+        widths[index] = Math.max(widths[index]!, display(row[index]).length);
+      }
+    }
     const renderRow = (values: readonly unknown[]): string =>
       `| ${values.map((value, index) => display(value).padEnd(widths[index] ?? 0)).join(' | ')} |`;
     const separator = `+-${widths.map((width) => '-'.repeat(width)).join('-+-')}-+`;
-    return [separator, renderRow(columns.map(({ name }) => name)), separator,
-      ...rows.map((row) => renderRow(row)), separator].join('\n');
+    const lines = [separator, renderRow(columns.map(({ name }) => name)), separator];
+    for (const row of rows) lines.push(renderRow(row));
+    lines.push(separator);
+    return lines.join('\n');
   }
 
   /** @internal */
@@ -388,10 +410,12 @@ export class GroupedDataFrame {
   agg(...aggregates: readonly string[]): DataFrame {
     validateExpressions('agg', aggregates);
     const selection = [...this.#expressions, ...aggregates].join(', ');
+    const grouping = this.#expressions.length === 0
+      ? ''
+      : ` GROUP BY ${this.#expressions.join(', ')}`;
     return this.#dataFrame.deriveQuery(
       `SELECT ${selection} FROM (${this.#dataFrame.queryText}) ` +
-        `AS ${quoteIdentifier('_spark_group_source')} ` +
-        `GROUP BY ${this.#expressions.join(', ')}`,
+        `AS ${quoteIdentifier('_spark_group_source')}${grouping}`,
     );
   }
 }

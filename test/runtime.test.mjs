@@ -505,6 +505,48 @@ test('cache retains evaluated partitions across actions', async () => {
   });
 });
 
+test('cached actions recover independently from cancellation', async () => {
+  const context = new SparkContext(new SparkConf().setMaster('local[2,1]'));
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const ownerController = new AbortController();
+  const waiterController = new AbortController();
+  const actions = [];
+  let evaluations = 0;
+  try {
+    const cached = context.parallelize([1], 1).map(async (value) => {
+      evaluations += 1;
+      if (evaluations === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      return value;
+    }).cache();
+    const owner = assert.rejects(cached.count({ signal: ownerController.signal }), /owner cancelled/);
+    actions.push(owner);
+    await entered.promise;
+    const waiter = assert.rejects(cached.count({ signal: waiterController.signal }), /waiter cancelled/);
+    const survivor = cached.count();
+    void survivor.catch(() => undefined);
+    actions.push(waiter, survivor);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(evaluations, 1);
+    waiterController.abort(new Error('waiter cancelled'));
+    await waiter;
+    ownerController.abort(new Error('owner cancelled'));
+    await owner;
+    assert.equal(await survivor, 1n);
+    assert.equal(await cached.count(), 1n);
+    assert.equal(evaluations, 2);
+  } finally {
+    release.resolve();
+    ownerController.abort();
+    waiterController.abort();
+    await Promise.allSettled(actions);
+    await context.stop();
+  }
+});
+
 test('checkpoint stores partition files and truncates the evaluated lineage', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'spark-checkpoint-'));
   const checkpointDirectory = join(directory, 'checkpoints');
@@ -581,6 +623,64 @@ test('checkpoint requires a directory and commits only after successful evaluati
     assert.deepEqual(await retried.collect(), [1, 2]);
     assert.equal(retried.isCheckpointed(), true);
   } finally {
+    await context.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('concurrent checkpoint actions wait and recover from owner cancellation', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'spark-checkpoint-concurrent-'));
+  const context = new SparkContext(new SparkConf().setMaster('local[2]'));
+  const checkpointStarted = Promise.withResolvers();
+  const waitersEvaluated = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const ownerController = new AbortController();
+  const waiterController = new AbortController();
+  const actions = [];
+  try {
+    context.setCheckpointDir(directory);
+    let evaluations = 0;
+    const values = context.parallelize([1], 1).map(async (value) => {
+      evaluations += 1;
+      if (evaluations === 2) {
+        checkpointStarted.resolve();
+        await release.promise;
+      }
+      if (evaluations === 4) waitersEvaluated.resolve();
+      return value;
+    });
+    values.checkpoint();
+
+    const owner = assert.rejects(values.count({ signal: ownerController.signal }), /owner cancelled/);
+    actions.push(owner);
+    await checkpointStarted.promise;
+    const cancelled = assert.rejects(
+      values.count({ signal: waiterController.signal }),
+      /waiter cancelled/,
+    );
+    actions.push(cancelled);
+    let completed = false;
+    const survivor = values.count().then((count) => {
+      completed = true;
+      return count;
+    });
+    actions.push(survivor);
+    await waitersEvaluated.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(completed, false);
+
+    waiterController.abort(new Error('waiter cancelled'));
+    await cancelled;
+    ownerController.abort(new Error('owner cancelled'));
+    await owner;
+    assert.equal(await survivor, 1n);
+    assert.equal(values.isCheckpointed(), true);
+    assert.deepEqual(await values.collect(), [1]);
+  } finally {
+    release.resolve();
+    ownerController.abort();
+    waiterController.abort();
+    await Promise.allSettled(actions);
     await context.stop();
     await rm(directory, { recursive: true, force: true });
   }
@@ -701,6 +801,79 @@ test('countByValue merges partition counts and retries failed partitions', async
     assert.deepEqual(await values.countByValue(), new Map([
       ['a', 2n], ['b', 1n], ['c', 1n],
     ]));
+  });
+});
+
+test('countByValue groups serializable values across partitions', async () => {
+  await withContext(async (context) => {
+    const counts = await context.parallelize([
+      { region: 'north' }, { region: 'south' }, { region: 'north' },
+    ], 3).countByValue();
+    assert.deepEqual([...counts], [
+      [{ region: 'north' }, 2n], [{ region: 'south' }, 1n],
+    ]);
+  });
+});
+
+test('collectAsMap uses value equality for serializable keys', async () => {
+  await withContext(async (context) => {
+    const result = await context.parallelizePairs([
+      [{ region: 'north' }, 1],
+      [{ region: 'south' }, 2],
+      [{ region: 'north' }, 3],
+    ], 3).collectAsMap();
+    assert.deepEqual([...result], [[{ region: 'north' }, 3], [{ region: 'south' }, 2]]);
+  });
+});
+
+test('empty takes honor cancellation and stopped contexts', async () => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  const empty = context.emptyRDD();
+  const controller = new AbortController();
+  controller.abort(new Error('take cancelled'));
+  await assert.rejects(empty.take(1, { signal: controller.signal }), /take cancelled/);
+  await context.stop();
+  await assert.rejects(empty.take(1), { code: 'CONTEXT_STOPPED' });
+  await assert.rejects(empty.first(), { code: 'CONTEXT_STOPPED' });
+});
+
+test('large takes and shuffle partitions avoid argument limits', async () => {
+  await withContext(async (context) => {
+    const size = 160_000;
+    const values = context.range(0, size, 1, 1);
+    const taken = await values.take(size);
+    assert.equal(taken.length, size);
+    assert.equal(taken.at(-1), size - 1);
+
+    const pairs = values.mapToPair((value) => [0, value]);
+    assert.equal(await pairs.partitionBy(1).count(), BigInt(size));
+    assert.equal(await pairs.repartitionAndSortWithinPartitions(1).count(), BigInt(size));
+  });
+});
+
+test('groupByKey combines large groups across partitions', async () => {
+  await withContext(async (context) => {
+    const size = 20_000;
+    const groups = await context.range(0, size, 1, 4)
+      .mapToPair((value) => ['key', value])
+      .groupByKey(2)
+      .collect();
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0][1].length, size);
+    assert.equal(groups[0][1][0], 0);
+    assert.equal(groups[0][1].at(-1), size - 1);
+  });
+});
+
+test('zipWithIndex evaluates a single partition once', async () => {
+  await withContext(async (context) => {
+    let evaluations = 0;
+    const values = context.parallelize([4, 5], 1).map((value) => {
+      evaluations += 1;
+      return value;
+    });
+    assert.deepEqual(await values.zipWithIndex().collect(), [[4, 0n], [5, 1n]]);
+    assert.equal(evaluations, 2);
   });
 });
 
@@ -1203,6 +1376,21 @@ test('context stop releases tasks blocked in asynchronous callbacks', async () =
   );
 });
 
+test('a task can await context shutdown', async () => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  try {
+    await assert.rejects(
+      context.parallelize([1], 1).map(async (value) => {
+        await context.stop();
+        return value;
+      }).collect(),
+      (error) => error.code === 'CONTEXT_STOPPED',
+    );
+  } finally {
+    await context.stop();
+  }
+});
+
 test('a failed partition cancels iteration in other partition tasks', async () => {
   await withContext(async (context) => {
     let completed = 0;
@@ -1390,19 +1578,25 @@ test('pipe terminates the child process when its Spark task is cancelled', async
 test('pipe closes its input task when a downstream action stops early', async () => {
   await withContext(async (context) => {
     let processed = 0;
-    const first = await context.parallelize(Array.from({ length: 1000 }, (_, i) => i), 1)
-      .map(async (value) => {
-        processed += 1;
-        await new Promise((resolve) => setTimeout(resolve, 1));
-        return value;
-      })
-      .pipe([
-        process.execPath,
-        '-e',
-        'const rl=require("node:readline").createInterface({input:process.stdin});rl.once("line",line=>{console.log(line);process.exit(0)})',
-      ], { bufferSize: 1 })
-      .take(1);
-    assert.deepEqual(first, ['0']);
-    assert.ok(processed < 100, `expected early stop, processed ${processed} values`);
+    let release;
+    const blocked = new Promise((resolve) => { release = resolve; });
+    try {
+      const first = await context.parallelize(Array.from({ length: 1000 }, (_, i) => i), 1)
+        .map(async (value) => {
+          processed += 1;
+          if (value > 0) await blocked;
+          return value;
+        })
+        .pipe([
+          process.execPath,
+          '-e',
+          'const rl=require("node:readline").createInterface({input:process.stdin});rl.once("line",line=>{console.log(line);process.exit(0)})',
+        ], { bufferSize: 1 })
+        .take(1, { signal: AbortSignal.timeout(10000) });
+      assert.deepEqual(first, ['0']);
+      assert.ok(processed <= 2, `expected early stop, processed ${processed} values`);
+    } finally {
+      release();
+    }
   });
 });

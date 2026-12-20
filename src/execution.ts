@@ -1,16 +1,185 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { SparkError } from './errors.js';
+import { invalidArgument, SparkError } from './errors.js';
 import { INTERNAL_FACTORY_TOKEN, isInternalFactoryToken } from './internal.js';
 import type { SparkContext } from './context.js';
 import type { RDD } from './rdd.js';
 
 const taskContextStorage = new AsyncLocalStorage<TaskContext>();
+const taskSlotStorage = new AsyncLocalStorage<TaskSlot>();
 
 export type MaybePromise<T> = T | Promise<T>;
 
 export type SyncOrAsyncIterable<T> =
   | Iterable<T>
   | AsyncIterable<T>;
+
+interface TaskExecutionOptions<T> {
+  readonly jobId: number;
+  readonly stageId: number;
+  readonly partitionId: number;
+  readonly maxFailures: number;
+  readonly signal: AbortSignal;
+  readonly run: (taskContext: TaskContext) => MaybePromise<T>;
+}
+
+interface TaskWaiter {
+  readonly signal: AbortSignal;
+  readonly resolve: () => void;
+  readonly onAbort: () => void;
+}
+
+/** Shares task slots across jobs and lets nested tasks run without deadlocking. */
+export class TaskScheduler {
+  readonly #waiters: TaskWaiter[] = [];
+  #available: number;
+
+  constructor(parallelism: number) {
+    if (!Number.isSafeInteger(parallelism) || parallelism < 1) {
+      throw invalidArgument('Task parallelism must be a positive safe integer');
+    }
+    this.#available = parallelism;
+  }
+
+  async run<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+    const resumeParent = taskSlotStorage.getStore()?.suspend();
+    let slot: TaskSlot | undefined;
+    try {
+      const waiting = this.acquire(signal);
+      if (waiting !== undefined) await waiting;
+      slot = new TaskSlot(this, signal);
+      signal.throwIfAborted();
+      return await taskSlotStorage.run(slot, work);
+    } finally {
+      slot?.close();
+      if (resumeParent !== undefined) await resumeParent();
+    }
+  }
+
+  currentOwner(): symbol | undefined {
+    return taskSlotStorage.getStore()?.id;
+  }
+
+  wait<T>(promise: Promise<T>, owner: symbol | undefined): Promise<T> {
+    // The owner must keep its slot while producing the shared result.
+    if (owner === this.currentOwner()) return promise;
+    const resumeParent = taskSlotStorage.getStore()?.suspend();
+    return resumeParent === undefined ? promise : promise.finally(resumeParent);
+  }
+
+  acquire(signal: AbortSignal): Promise<void> | undefined {
+    signal.throwIfAborted();
+    if (this.#available > 0) {
+      this.#available -= 1;
+      return;
+    }
+    return new Promise<void>((resolve, reject) => {
+      const waiter: TaskWaiter = {
+        signal,
+        resolve,
+        onAbort: () => {
+          const index = this.#waiters.indexOf(waiter);
+          if (index !== -1) this.#waiters.splice(index, 1);
+          reject(signal.reason);
+        },
+      };
+      this.#waiters.push(waiter);
+      signal.addEventListener('abort', waiter.onAbort, { once: true });
+      if (signal.aborted) waiter.onAbort();
+    });
+  }
+
+  release(): void {
+    const waiter = this.#waiters.shift();
+    if (waiter === undefined) {
+      this.#available += 1;
+      return;
+    }
+    waiter.signal.removeEventListener('abort', waiter.onAbort);
+    waiter.resolve();
+  }
+}
+
+interface SlotResumption {
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
+}
+
+class TaskSlot {
+  readonly id = Symbol('task-slot');
+  readonly #scheduler: TaskScheduler;
+  readonly #signal: AbortSignal;
+  #held = true;
+  #closed = false;
+  #children = 0;
+  #resuming = false;
+  #resumption: SlotResumption | undefined;
+
+  constructor(scheduler: TaskScheduler, signal: AbortSignal) {
+    this.#scheduler = scheduler;
+    this.#signal = signal;
+  }
+
+  suspend(): (() => Promise<void>) | undefined {
+    if (this.#closed) return undefined;
+    if (this.#resumption === undefined) {
+      let resolve!: () => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+      });
+      this.#resumption = { promise, resolve, reject };
+    }
+    const resumption = this.#resumption;
+    this.#children += 1;
+    // Nested work can use this slot until all children have returned.
+    if (this.#held) {
+      this.#held = false;
+      this.#scheduler.release();
+    }
+    let returned = false;
+    return async () => {
+      if (!returned) {
+        returned = true;
+        this.#children -= 1;
+        if (this.#children === 0 && !this.#closed && !this.#resuming) {
+          this.#resuming = true;
+          void this.#resume(resumption);
+        }
+      }
+      await resumption.promise;
+    };
+  }
+
+  async #resume(resumption: SlotResumption): Promise<void> {
+    try {
+      const waiting = this.#scheduler.acquire(this.#signal);
+      if (waiting !== undefined) await waiting;
+      this.#resuming = false;
+      if (this.#closed || this.#children !== 0) {
+        this.#scheduler.release();
+        if (this.#closed) resumption.resolve();
+        return;
+      }
+      this.#held = true;
+      this.#resumption = undefined;
+      resumption.resolve();
+    } catch (error) {
+      this.#resuming = false;
+      resumption.reject(error);
+    }
+  }
+
+  close(): void {
+    this.#closed = true;
+    if (this.#held) {
+      this.#held = false;
+      this.#scheduler.release();
+    }
+    this.#resumption?.resolve();
+  }
+}
 
 export interface TaskContextOptions {
   readonly jobId: number;
@@ -135,9 +304,13 @@ export class EvaluationContext {
   readonly #maxFailures: number;
   readonly #stageForRDD: (rddId: number) => number | undefined;
   readonly #onTaskFailure: (error: unknown) => void;
-  readonly #shared = new Map<unknown, Promise<unknown>>();
+  readonly #scheduler: TaskScheduler;
+  readonly #shared = new Map<unknown, {
+    readonly promise: Promise<unknown>;
+    readonly owner: symbol | undefined;
+  }>();
   readonly #cleanup = new Map<unknown, () => MaybePromise<void>>();
-  #cleaned = false;
+  #cleanupPromise: Promise<void> | undefined;
 
   constructor(
     sparkContext: SparkContext,
@@ -148,6 +321,7 @@ export class EvaluationContext {
       readonly maxFailures: number;
       readonly stageForRDD?: (rddId: number) => number | undefined;
       readonly onTaskFailure: (error: unknown) => void;
+      readonly scheduler?: TaskScheduler;
     },
   ) {
     this.sparkContext = sparkContext;
@@ -157,6 +331,19 @@ export class EvaluationContext {
     this.#maxFailures = options.maxFailures;
     this.#stageForRDD = options.stageForRDD ?? (() => undefined);
     this.#onTaskFailure = options.onTaskFailure;
+    this.#scheduler = options.scheduler ?? new TaskScheduler(options.parallelism);
+  }
+
+  runTask<T>(options: TaskExecutionOptions<T>): Promise<T> {
+    return this.#scheduler.run(options.signal, () => executeTaskWithRetries(options));
+  }
+
+  currentTaskOwner(): symbol | undefined {
+    return this.#scheduler.currentOwner();
+  }
+
+  waitFor<T>(promise: Promise<T>, owner: symbol | undefined): Promise<T> {
+    return this.#scheduler.wait(promise, owner);
   }
 
   async collectPartitions<T>(
@@ -213,7 +400,7 @@ export class EvaluationContext {
         const partitionId = partitionIds[resultIndex];
         if (partitionId === undefined) return;
         try {
-          results[resultIndex] = await executeTaskWithRetries({
+          results[resultIndex] = await this.runTask({
             jobId: this.jobId,
             stageId,
             partitionId,
@@ -246,26 +433,31 @@ export class EvaluationContext {
   }
 
   registerCleanup(key: unknown, cleanup: () => MaybePromise<void>): void {
-    if (this.#cleaned) return;
+    if (this.#cleanupPromise !== undefined) return;
     if (!this.#cleanup.has(key)) this.#cleanup.set(key, cleanup);
   }
 
-  async cleanup(): Promise<void> {
-    if (this.#cleaned) return;
-    this.#cleaned = true;
+  cleanup(): Promise<void> {
+    if (this.#cleanupPromise !== undefined) return this.#cleanupPromise;
     const callbacks = [...this.#cleanup.values()];
     this.#cleanup.clear();
-    await Promise.allSettled(callbacks.map((callback) => Promise.resolve().then(callback)));
+    this.#cleanupPromise = Promise.allSettled(
+      callbacks.map((callback) => Promise.resolve().then(callback)),
+    ).then(() => undefined);
+    return this.#cleanupPromise;
   }
 
   getOrCreate<T>(key: unknown, create: () => Promise<T>): Promise<T> {
     const existing = this.#shared.get(key);
-    if (existing !== undefined) return existing as Promise<T>;
+    if (existing !== undefined) {
+      return this.waitFor(existing.promise as Promise<T>, existing.owner);
+    }
 
     const pending = Promise.resolve().then(create);
-    this.#shared.set(key, pending);
+    const entry = { promise: pending, owner: this.currentTaskOwner() };
+    this.#shared.set(key, entry);
     void pending.catch(() => {
-      if (this.#shared.get(key) === pending) this.#shared.delete(key);
+      if (this.#shared.get(key) === entry) this.#shared.delete(key);
     });
     return pending;
   }
@@ -338,14 +530,7 @@ export function nextWithSignal<T>(
   });
 }
 
-export async function executeTaskWithRetries<T>(options: {
-  readonly jobId: number;
-  readonly stageId: number;
-  readonly partitionId: number;
-  readonly maxFailures: number;
-  readonly signal: AbortSignal;
-  readonly run: (taskContext: TaskContext) => MaybePromise<T>;
-}): Promise<T> {
+export async function executeTaskWithRetries<T>(options: TaskExecutionOptions<T>): Promise<T> {
   for (let attemptNumber = 0;
     attemptNumber < options.maxFailures;
     attemptNumber += 1) {
@@ -377,7 +562,8 @@ export async function executeTaskWithRetries<T>(options: {
   throw new Error('Task retry loop ended without a result');
 }
 
-function waitWithSignal<T>(
+/** @internal */
+export function waitWithSignal<T>(
   value: MaybePromise<T>,
   signal: AbortSignal,
 ): Promise<T> {

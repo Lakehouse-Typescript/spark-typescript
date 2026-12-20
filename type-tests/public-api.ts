@@ -1,4 +1,4 @@
-import type { Column, SqlRow } from 'spark-sql';
+import type { Column, SqlRow, TableProvider } from 'spark-sql';
 import {
   Broadcast,
   DoubleAccumulator,
@@ -140,8 +140,11 @@ const session = SparkSession.builder()
   .appName('api-types')
   .master('local[2]')
   .config('spark.default.parallelism', 2)
+  .sqlOptions({ limits: { maxWorkingMemoryBytes: 1024 ** 3 } })
   .getOrCreate();
 const dataFrame: DataFrame = session.createDataFrame(sqlRows, schema, 'items');
+declare const provider: TableProvider;
+const registered: SparkSession = session.registerTable('provider_items', provider);
 const selected: Promise<SqlRow[]> = dataFrame
   .where('id > 0')
   .select('label')
@@ -152,6 +155,7 @@ const remoteSession: ConnectSparkSession = ConnectSparkSession.builder()
 const thriftConnection = connectSparkThrift({ host: 'localhost', port: 10000 });
 
 void count;
+void registered;
 void remoteTask;
 void workerStart;
 void workerOptions;

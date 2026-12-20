@@ -1,12 +1,13 @@
 import { SparkError } from './errors.js';
 import { isInternalFactoryToken } from './internal.js';
 
-/** A read-only value shared by all tasks in this local runtime. */
+/** A read-only value shared by tasks. */
 export class Broadcast<T> {
   readonly id: number;
   #value: T | undefined;
   #destroyed = false;
   readonly #onDestroy: () => void;
+  readonly #onUnpersist: () => void;
 
   /** @internal */
   static _create<T>(
@@ -14,6 +15,7 @@ export class Broadcast<T> {
     id: number,
     value: T,
     onDestroy: () => void,
+    onUnpersist: () => void,
   ): Broadcast<T> {
     if (!isInternalFactoryToken(token)) {
       throw new SparkError(
@@ -21,7 +23,7 @@ export class Broadcast<T> {
         'Create broadcast variables with SparkContext.broadcast()',
       );
     }
-    return new Broadcast(token, id, value, onDestroy);
+    return new Broadcast(token, id, value, onDestroy, onUnpersist);
   }
 
   private constructor(
@@ -29,6 +31,7 @@ export class Broadcast<T> {
     id: number,
     value: T,
     onDestroy: () => void,
+    onUnpersist: () => void,
   ) {
     if (!isInternalFactoryToken(token)) {
       throw new SparkError(
@@ -39,6 +42,7 @@ export class Broadcast<T> {
     this.id = id;
     this.#value = value;
     this.#onDestroy = onDestroy;
+    this.#onUnpersist = onUnpersist;
   }
 
   get value(): T {
@@ -55,8 +59,9 @@ export class Broadcast<T> {
     return this.#destroyed;
   }
 
-  /** Keeps the value available for later tasks in the local runtime. */
+  /** Releases executor copies after active tasks finish. */
   unpersist(): this {
+    if (!this.#destroyed) this.#onUnpersist();
     return this;
   }
 

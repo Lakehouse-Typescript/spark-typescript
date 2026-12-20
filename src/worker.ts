@@ -17,6 +17,7 @@ import type {
 import { TaskContext } from './execution.js';
 import { ShuffleBlockStore, validateShuffleBlockAddress } from './shuffle-store.js';
 import type { ShuffleBlockAddress } from './shuffle-store.js';
+import { ShuffleFetchError } from './shuffle-fetch.js';
 import { SparkKeyMap } from './key-map.js';
 import { defaultPartition } from './pair-rdd.js';
 
@@ -52,6 +53,7 @@ interface RemoteShuffleBlockUpload {
 export class SparkWorkerServer {
   #url = '';
   #closed = false;
+  #closePromise: Promise<void> | undefined;
   readonly #server: Server;
   readonly #shuffleStore: ShuffleBlockStore;
   readonly #authToken: Buffer;
@@ -175,12 +177,17 @@ export class SparkWorkerServer {
     return this.#broadcastUploadCount;
   }
 
-  async close(): Promise<void> {
-    if (this.#closed) return;
+  close(): Promise<void> {
+    if (this.#closePromise !== undefined) return this.#closePromise;
     this.#closed = true;
+    this.#closePromise = Promise.resolve().then(() => this.#finishClose());
     for (const task of this.#activeTasks) {
       task.abort(new SparkError('CONTEXT_STOPPED', 'Worker server is closing'));
     }
+    return this.#closePromise;
+  }
+
+  async #finishClose(): Promise<void> {
     const closed = new Promise<void>((resolve, reject) => {
       this.#server.close((error) => error === undefined ? resolve() : reject(error));
     });
@@ -443,7 +450,7 @@ async function handleRequest(
           controller.signal,
         ),
       );
-      result = [];
+      result = task.shuffleOutput.partitionMode === 'roundRobin' ? [remoteResult.length] : [];
     }
     controller.signal.throwIfAborted();
     const payload = serialize({
@@ -471,6 +478,7 @@ async function handleRequest(
         name: error instanceof Error ? error.name : 'Error',
         message: error instanceof Error ? error.message : String(error),
         code: error instanceof SparkError ? error.code : undefined,
+        ...(error instanceof ShuffleFetchError ? { shuffleFetch: error.failure } : {}),
       },
     });
     response.writeHead(500, { 'content-type': 'application/vnd.spark-typescript.task' });
@@ -633,40 +641,64 @@ async function readShuffleBlock(
   maxResponseBytes: number,
 ): Promise<readonly unknown[]> {
   signal.throwIfAborted();
-    const path = [
-      'v1/shuffles',
-      encodeURIComponent(source.contextId),
-      encodeURIComponent(source.shuffleId),
-      String(mapOutput.mapPartitionId),
-      String(mapOutput.attemptNumber),
-      String(source.reducePartitionId),
-    ].join('/');
-    const response = await fetch(new URL(path, `${mapOutput.endpoint}/`), {
+  const reducePartitionId = (source.reducePartitionId + (mapOutput.roundRobinOffset ?? 0)) %
+    source.numPartitions;
+  const path = [
+    'v1/shuffles',
+    encodeURIComponent(source.contextId),
+    encodeURIComponent(source.shuffleId),
+    String(mapOutput.mapPartitionId),
+    String(mapOutput.attemptNumber),
+    String(reducePartitionId),
+  ].join('/');
+  const failure = {
+    contextId: source.contextId,
+    shuffleId: source.shuffleId,
+    mapPartitionId: mapOutput.mapPartitionId,
+    attemptNumber: mapOutput.attemptNumber,
+    endpoint: mapOutput.endpoint,
+  };
+  let response: Response;
+  try {
+    response = await fetch(new URL(path, `${mapOutput.endpoint}/`), {
       headers: { authorization: `Bearer ${authToken}` },
       signal,
     });
-    if (!response.ok) {
-      throw new SparkError(
-        'TASK_FAILED',
-        `Shuffle block ${mapOutput.mapPartitionId}/${source.reducePartitionId} returned HTTP ${response.status}`,
-      );
+  } catch (error) {
+    signal.throwIfAborted();
+    throw new ShuffleFetchError(failure, 'Shuffle worker is unavailable', { cause: error });
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    const message = `Shuffle block ${mapOutput.mapPartitionId}/${source.reducePartitionId} returned HTTP ${response.status}`;
+    if (response.status === 404 || response.status >= 500) {
+      throw new ShuffleFetchError(failure, message);
     }
-    if (!(response.headers.get('content-type') ?? '').startsWith(
-      'application/vnd.spark-typescript.shuffle-block',
-    )) {
-      throw invalidArgument('Shuffle worker returned an invalid block content type');
-    }
-    const body = await readResponseBody(response, maxResponseBytes);
-    const block = deserialize(body) as RemoteShuffleBlockUpload;
-    validateShuffleBlockUpload(block);
-    if (block.address.contextId !== source.contextId ||
-      block.address.shuffleId !== source.shuffleId ||
-      block.address.mapPartitionId !== mapOutput.mapPartitionId ||
-      block.address.attemptNumber !== mapOutput.attemptNumber ||
-      block.address.reducePartitionId !== source.reducePartitionId) {
-      throw invalidArgument('Shuffle worker returned a block with mismatched identifiers');
-    }
-    return block.records;
+    throw new SparkError('TASK_FAILED', message);
+  }
+  if (!(response.headers.get('content-type') ?? '').startsWith(
+    'application/vnd.spark-typescript.shuffle-block',
+  )) {
+    throw invalidArgument('Shuffle worker returned an invalid block content type');
+  }
+  let body: Buffer;
+  try {
+    body = await readResponseBody(response, maxResponseBytes);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof SparkError) throw error;
+    throw new ShuffleFetchError(failure, 'Shuffle block could not be read', { cause: error });
+  }
+  const block = deserialize(body) as RemoteShuffleBlockUpload;
+  validateShuffleBlockUpload(block);
+  if (block.address.contextId !== source.contextId ||
+    block.address.shuffleId !== source.shuffleId ||
+    block.address.mapPartitionId !== mapOutput.mapPartitionId ||
+    block.address.attemptNumber !== mapOutput.attemptNumber ||
+    block.address.reducePartitionId !== reducePartitionId) {
+    throw invalidArgument('Shuffle worker returned a block with mismatched identifiers');
+  }
+  return block.records;
 }
 
 async function readResponseBody(response: Response, maximumBytes: number): Promise<Buffer> {
@@ -1093,7 +1125,13 @@ function validateRemoteShuffleSource(
       typeof mapOutput.mapPartitionId !== 'number' ||
       !Number.isSafeInteger(mapOutput.mapPartitionId) || mapOutput.mapPartitionId < 0 ||
       typeof mapOutput.attemptNumber !== 'number' ||
-      !Number.isSafeInteger(mapOutput.attemptNumber) || mapOutput.attemptNumber < 0) {
+      !Number.isSafeInteger(mapOutput.attemptNumber) || mapOutput.attemptNumber < 0 ||
+      (mapOutput.recordCount !== undefined &&
+        (!Number.isSafeInteger(mapOutput.recordCount) || (mapOutput.recordCount as number) < 0)) ||
+      (mapOutput.roundRobinOffset !== undefined &&
+        (!Number.isSafeInteger(mapOutput.roundRobinOffset) ||
+          (mapOutput.roundRobinOffset as number) < 0 ||
+          (mapOutput.roundRobinOffset as number) >= value.numPartitions))) {
       throw invalidArgument('Remote shuffle map output is invalid');
     }
     let endpoint: URL;

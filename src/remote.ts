@@ -1,6 +1,7 @@
 import { invalidArgument } from './errors.js';
 import { deserialize, serialize } from 'node:v8';
 import { SparkKeyMap } from './key-map.js';
+import { compareValues as compareDefaultKeys, sortValues } from './ordering.js';
 import { pipePartition } from './pipe.js';
 import type { PipeOptions, PipeTextEncoding } from './pipe.js';
 import {
@@ -67,6 +68,9 @@ export interface RemoteShuffleMapOutput {
   readonly endpoint: string;
   readonly mapPartitionId: number;
   readonly attemptNumber: number;
+  readonly recordCount?: number;
+  /** Rotation from the logical reducer to the stored block. */
+  readonly roundRobinOffset?: number;
 }
 
 export interface RemoteShuffleRDDSource {
@@ -478,24 +482,22 @@ export async function executeRemotePlan(
       }
     })();
   } else if (plan.source.kind === 'cartesian') {
-    const [leftRows, rightRows] = await Promise.all([
-      executeRemotePlan(
-        plan.source.left,
-        plan.source.left.source.kind === 'parallelized' ? 0 : plan.source.leftPartitionId,
-        plan.source.leftPartitionId,
-        signal,
-        resolveBroadcast,
-        resolveShuffle,
-      ),
-      executeRemotePlan(
-        plan.source.right,
-        plan.source.right.source.kind === 'parallelized' ? 0 : plan.source.rightPartitionId,
-        plan.source.rightPartitionId,
-        signal,
-        resolveBroadcast,
-        resolveShuffle,
-      ),
-    ]);
+    const leftRows = await executeRemotePlan(
+      plan.source.left,
+      plan.source.left.source.kind === 'parallelized' ? 0 : plan.source.leftPartitionId,
+      plan.source.leftPartitionId,
+      signal,
+      resolveBroadcast,
+      resolveShuffle,
+    );
+    const rightRows = await executeRemotePlan(
+      plan.source.right,
+      plan.source.right.source.kind === 'parallelized' ? 0 : plan.source.rightPartitionId,
+      plan.source.rightPartitionId,
+      signal,
+      resolveBroadcast,
+      resolveShuffle,
+    );
     values = (async function* () {
       for (const left of leftRows) {
         for (const right of rightRows) {
@@ -505,24 +507,22 @@ export async function executeRemotePlan(
       }
     })();
   } else if (plan.source.kind === 'zip' || plan.source.kind === 'zipPartitions') {
-    const [leftRows, rightRows] = await Promise.all([
-      executeRemotePlan(
-        plan.source.left,
-        plan.source.left.source.kind === 'parallelized' ? 0 : plan.source.leftPartitionId,
-        plan.source.leftPartitionId,
-        signal,
-        resolveBroadcast,
-        resolveShuffle,
-      ),
-      executeRemotePlan(
-        plan.source.right,
-        plan.source.right.source.kind === 'parallelized' ? 0 : plan.source.rightPartitionId,
-        plan.source.rightPartitionId,
-        signal,
-        resolveBroadcast,
-        resolveShuffle,
-      ),
-    ]);
+    const leftRows = await executeRemotePlan(
+      plan.source.left,
+      plan.source.left.source.kind === 'parallelized' ? 0 : plan.source.leftPartitionId,
+      plan.source.leftPartitionId,
+      signal,
+      resolveBroadcast,
+      resolveShuffle,
+    );
+    const rightRows = await executeRemotePlan(
+      plan.source.right,
+      plan.source.right.source.kind === 'parallelized' ? 0 : plan.source.rightPartitionId,
+      plan.source.rightPartitionId,
+      signal,
+      resolveBroadcast,
+      resolveShuffle,
+    );
     if (plan.source.kind === 'zip') {
       if (leftRows.length !== rightRows.length) {
         throw invalidArgument('zip() partition has unequal row counts');
@@ -829,8 +829,8 @@ export async function executeRemotePlan(
             const compared = mapper === undefined
               ? compareDefaultKeys(left[0], right[0])
               : mapper(left[0], right[0]) as number;
-            if (typeof compared !== 'number') {
-              throw invalidArgument('Remote sort comparator must return a number');
+            if (typeof compared !== 'number' || !Number.isFinite(compared)) {
+              throw invalidArgument('Remote sort comparator must return a number that is finite');
             }
             return operation.ascending === false ? -compared : compared;
           });
@@ -853,8 +853,7 @@ export async function executeRemotePlan(
             signal.throwIfAborted();
             addRemoteOrderedCandidate(candidates, value, operation.limit!, compare);
           }
-          candidates.sort(compare);
-          yield* candidates;
+          yield* sortValues(candidates, compare);
         })();
         break;
       case 'combineByKey': {
@@ -888,34 +887,6 @@ export async function executeRemotePlan(
   }
 
   return collectAsync(values, signal);
-}
-
-function compareDefaultKeys(left: unknown, right: unknown): number {
-  if (Object.is(left, right)) return 0;
-  if (left === null || left === undefined) return -1;
-  if (right === null || right === undefined) return 1;
-  if (typeof left === 'number' && typeof right === 'number') {
-    if (Number.isNaN(left)) return Number.isNaN(right) ? 0 : 1;
-    if (Number.isNaN(right)) return -1;
-    if (left === 0 && right === 0) return Object.is(left, -0) ? -1 : 1;
-    return left < right ? -1 : 1;
-  }
-  if (typeof left === 'bigint' && typeof right === 'bigint') {
-    return left < right ? -1 : 1;
-  }
-  if (typeof left === 'string' && typeof right === 'string') {
-    return left < right ? -1 : 1;
-  }
-  if (left instanceof Date && right instanceof Date) {
-    const leftTime = left.getTime();
-    const rightTime = right.getTime();
-    if (Number.isNaN(leftTime)) return Number.isNaN(rightTime) ? 0 : 1;
-    if (Number.isNaN(rightTime)) return -1;
-    return leftTime < rightTime ? -1 : leftTime > rightTime ? 1 : 0;
-  }
-  const leftText = String(left);
-  const rightText = String(right);
-  return leftText < rightText ? -1 : leftText > rightText ? 1 : 0;
 }
 
 function addRemoteOrderedCandidate<T>(

@@ -5,8 +5,18 @@ import {
   SparkError,
 } from './errors.js';
 import { readCheckpointPartition, writeCheckpointPartition } from './checkpoint.js';
-import { collectAsync, EvaluationContext, iterate, TaskContext, type MaybePromise, type SyncOrAsyncIterable } from './execution.js';
+import {
+  collectAsync,
+  EvaluationContext,
+  iterate,
+  TaskContext,
+  waitWithSignal,
+  type MaybePromise,
+  type SyncOrAsyncIterable,
+} from './execution.js';
 import { pipeCommandArguments, pipePartition } from './pipe.js';
+import { SparkKeyMap } from './key-map.js';
+import { compareValues, sortValues } from './ordering.js';
 import type { PipeOptions } from './pipe.js';
 import type { SparkContext } from './context.js';
 import type { PairRDD } from './pair-rdd.js';
@@ -83,7 +93,11 @@ export class RDD<T> {
   readonly #dependencies: readonly RDDDependency[];
   readonly #compute: PartitionCompute<T>;
   readonly #remotePlan: RemoteRDDPlan | RemoteRDDPlanProvider | undefined;
-  readonly #cachedPartitions = new Map<number, Promise<readonly T[]>>();
+  readonly #cachedPartitions = new Map<number, {
+    readonly result: Promise<readonly T[]>;
+    readonly signal: AbortSignal;
+    readonly owner: symbol | undefined;
+  }>();
   #checkpointRequested = false;
   #checkpointDirectory: string | undefined;
   #hasBeenEvaluated = false;
@@ -506,10 +520,8 @@ export class RDD<T> {
         try {
           for (;;) {
             evaluation.signal.throwIfAborted();
-            const [leftValue, rightValue] = await Promise.all([
-              leftIterator.next(),
-              rightIterator.next(),
-            ]);
+            const leftValue = await leftIterator.next();
+            const rightValue = await rightIterator.next();
             evaluation.signal.throwIfAborted();
             if (leftValue.done || rightValue.done) {
               if (leftValue.done !== rightValue.done) {
@@ -655,6 +667,7 @@ export class RDD<T> {
       ? undefined
       : async (partitionId, evaluation) => {
           const offsets = await evaluation.getOrCreate(offsetsKey, async () => {
+            if (parent.numPartitions <= 1) return [0n];
             const counts = await evaluation.collectPartitions(remoteCounts);
             if (counts.length !== parent.numPartitions) {
               throw new SparkError(
@@ -698,12 +711,20 @@ export class RDD<T> {
       [this],
       async function* (partitionId, evaluation) {
         const offsets = await evaluation.getOrCreate(offsetsKey, async () => {
+          if (parent.numPartitions <= 1) return [0n];
           const result: bigint[] = [];
           let offset = 0n;
-          const input = await evaluation.collectPartitions(parent);
-          for (const partition of input) {
+          const counts = await evaluation.runPartitions(parent, async (_partitionId, values) => {
+            let count = 0n;
+            for await (const _value of values) {
+              evaluation.signal.throwIfAborted();
+              count += 1n;
+            }
+            return count;
+          });
+          for (const count of counts) {
             result.push(offset);
-            offset += BigInt(partition.length);
+            offset += count;
           }
           return result;
         });
@@ -1096,58 +1117,15 @@ export class RDD<T> {
     if (!Number.isSafeInteger(count) || count < 0) {
       throw invalidArgument('take() requires a non-negative safe integer');
     }
+    this.context._assertActive();
+    options.signal?.throwIfAborted();
     if (count === 0) {
-      this.context._assertActive();
-      options.signal?.throwIfAborted();
       return [];
     }
 
     const result: T[] = [];
-    if (this.context.isRemote) {
-      for (let partitionId = 0;
-        partitionId < this.numPartitions && result.length < count;
-        partitionId += 1) {
-        const limit = count - result.length;
-        const takePartition = this.context.task(async function* (
-          values: AsyncIterable<T>,
-        ) {
-          let taken = 0;
-          for await (const value of values) {
-            TaskContext.get().signal.throwIfAborted();
-            yield value;
-            taken += 1;
-            if (taken >= limit) return;
-          }
-        }, { limit });
-        const limited = this.mapPartitions(takePartition);
-        const [partitionValues] = await this.context.runJob(
-          limited,
-          (_task, values) => collectAsync(values, options.signal),
-          [partitionId],
-          options,
-        );
-        result.push(...(partitionValues ?? []));
-      }
-      return result;
-    }
-    for (let partitionId = 0;
-      partitionId < this.numPartitions && result.length < count;
-      partitionId += 1) {
-      const [partitionValues] = await this.context.runJob(
-        this,
-        async (_task, values) => {
-          const selected: T[] = [];
-          for await (const value of values) {
-            options.signal?.throwIfAborted();
-            selected.push(value);
-            if (selected.length >= count - result.length) break;
-          }
-          return selected;
-        },
-        [partitionId],
-        options,
-      );
-      result.push(...(partitionValues ?? []));
+    for await (const rows of this.context.iteratePartitionBatches(this, options, count)) {
+      for (const value of rows) result.push(value);
     }
     return result;
   }
@@ -1220,7 +1198,7 @@ export class RDD<T> {
             evaluation.signal.throwIfAborted();
             addOrderedCandidate(candidates, value, count, orderedCompare);
           }
-          yield* candidates.sort(orderedCompare);
+          yield* sortValues(candidates, orderedCompare);
         },
         undefined,
         remotePlan,
@@ -1230,7 +1208,7 @@ export class RDD<T> {
       for (const partial of partials) {
         addOrderedCandidate(result, partial, count, orderedCompare);
       }
-      return result.sort(orderedCompare);
+      return sortValues(result, orderedCompare);
     }
     const partials = await this.context.runJob(
       this,
@@ -1240,7 +1218,7 @@ export class RDD<T> {
           options.signal?.throwIfAborted();
           addOrderedCandidate(partitionRows, value, count, orderedCompare);
         }
-        return partitionRows.sort(orderedCompare);
+        return sortValues(partitionRows, orderedCompare);
       },
       undefined,
       options,
@@ -1251,7 +1229,7 @@ export class RDD<T> {
         addOrderedCandidate(result, value, count, orderedCompare);
       }
     }
-    return result.sort(orderedCompare);
+    return sortValues(result, orderedCompare);
   }
 
   async top(
@@ -1289,7 +1267,7 @@ export class RDD<T> {
     const partialCounts = await this.context.runJob(
       this,
       async (_task, values) => {
-        const counts = new Map<T, bigint>();
+        const counts = new SparkKeyMap<T, bigint>();
         for await (const value of values) {
           options.signal?.throwIfAborted();
           counts.set(value, (counts.get(value) ?? 0n) + 1n);
@@ -1299,13 +1277,13 @@ export class RDD<T> {
       undefined,
       options,
     );
-    const counts = new Map<T, bigint>();
+    const counts = new SparkKeyMap<T, bigint>();
     for (const partitionCounts of partialCounts) {
       for (const [value, count] of partitionCounts) {
         counts.set(value, (counts.get(value) ?? 0n) + count);
       }
     }
-    return counts;
+    return new Map(counts);
   }
 
   async reduce(
@@ -1682,17 +1660,44 @@ export class RDD<T> {
       return;
     }
 
-    let pending = this.#cachedPartitions.get(partitionId);
-    if (pending === undefined) {
-      pending = collectAsync(compute(partitionId, evaluation), evaluation.signal);
-      this.#cachedPartitions.set(partitionId, pending);
-      void pending.catch(() => {
-        if (this.#cachedPartitions.get(partitionId) === pending) {
+    for (;;) {
+      evaluation.signal.throwIfAborted();
+      if (!this.#shouldCache) {
+        yield* compute(partitionId, evaluation);
+        return;
+      }
+      let cached = this.#cachedPartitions.get(partitionId);
+      if (cached === undefined) {
+        const result = collectAsync(compute(partitionId, evaluation), evaluation.signal);
+        cached = {
+          result,
+          signal: evaluation.signal,
+          owner: evaluation.currentTaskOwner(),
+        };
+        this.#cachedPartitions.set(partitionId, cached);
+        const entry = cached;
+        void result.catch(() => {
+          if (this.#cachedPartitions.get(partitionId) === entry) {
+            this.#cachedPartitions.delete(partitionId);
+          }
+        });
+      }
+      let rows: readonly T[];
+      try {
+        const pending = waitWithSignal(cached.result, evaluation.signal);
+        rows = await evaluation.waitFor(pending, cached.owner);
+      } catch (error) {
+        evaluation.signal.throwIfAborted();
+        if (cached.signal === evaluation.signal) throw error;
+        if (this.#cachedPartitions.get(partitionId) === cached) {
           this.#cachedPartitions.delete(partitionId);
         }
-      });
+        continue;
+      }
+      evaluation.signal.throwIfAborted();
+      yield* rows;
+      return;
     }
-    yield* await pending;
   }
 
   /** @internal */
@@ -1988,37 +1993,6 @@ function addOrderedCandidate<T>(
     [heap[parent], heap[worse]] = [heap[worse] as T, heap[parent] as T];
     parent = worse;
   }
-}
-
-function compareValues(left: unknown, right: unknown): number {
-  if (Object.is(left, right)) return 0;
-  if (left === null || left === undefined) return -1;
-  if (right === null || right === undefined) return 1;
-  if (typeof left === 'number' && typeof right === 'number') {
-    if (Number.isNaN(left)) return Number.isNaN(right) ? 0 : 1;
-    if (Number.isNaN(right)) return -1;
-    if (left === 0 && right === 0) {
-      if (Object.is(left, right)) return 0;
-      return Object.is(left, -0) ? -1 : 1;
-    }
-    return left < right ? -1 : 1;
-  }
-  if (typeof left === 'bigint' && typeof right === 'bigint') {
-    return left < right ? -1 : 1;
-  }
-  if (typeof left === 'string' && typeof right === 'string') {
-    return left < right ? -1 : 1;
-  }
-  if (left instanceof Date && right instanceof Date) {
-    const leftTime = left.getTime();
-    const rightTime = right.getTime();
-    if (Number.isNaN(leftTime)) return Number.isNaN(rightTime) ? 0 : 1;
-    if (Number.isNaN(rightTime)) return -1;
-    return leftTime < rightTime ? -1 : leftTime > rightTime ? 1 : 0;
-  }
-  const leftText = String(left);
-  const rightText = String(right);
-  return leftText < rightText ? -1 : leftText > rightText ? 1 : 0;
 }
 
 function formatTextValue(value: unknown): string {

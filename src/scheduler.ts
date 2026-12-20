@@ -1,8 +1,8 @@
 import {
   EvaluationContext,
-  executeTaskWithRetries,
   TaskContext,
 } from './execution.js';
+import type { TaskScheduler } from './execution.js';
 import type { SparkContext } from './context.js';
 import type { RDD } from './rdd.js';
 
@@ -37,6 +37,7 @@ export async function runTasks<T>(options: {
   readonly maxFailures?: number;
   readonly stageId?: number;
   readonly stageForRDD?: (rddId: number) => number | undefined;
+  readonly scheduler?: TaskScheduler;
   readonly tasks: readonly PartitionTask<T>[];
   readonly signal?: AbortSignal;
 }): Promise<T[]> {
@@ -53,6 +54,7 @@ export async function runTasks<T>(options: {
     {
       parallelism: options.parallelism,
       maxFailures,
+      ...(options.scheduler === undefined ? {} : { scheduler: options.scheduler }),
       ...(options.stageForRDD === undefined
         ? {}
         : { stageForRDD: options.stageForRDD }),
@@ -110,7 +112,7 @@ export async function runTaskWithRetries<T>(options: {
   readonly signal: AbortSignal;
   readonly evaluation: EvaluationContext;
 }): Promise<T> {
-  return executeTaskWithRetries({
+  return options.evaluation.runTask({
     jobId: options.jobId,
     stageId: options.stageId,
     partitionId: options.task.partitionId,

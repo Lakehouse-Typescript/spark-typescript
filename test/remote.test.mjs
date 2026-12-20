@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -144,9 +144,9 @@ test('Spark SQL queries remote RDD-backed DataFrames', async () => {
     const spark = new SparkSession(context);
     const people = spark.createDataFrame(
       context.parallelize([
-        [1, 'Ada'],
-        [2, 'Ada'],
-        [3, 'Grace'],
+        [1, 'User01'],
+        [2, 'User01'],
+        [3, 'User14'],
       ], 2),
       [
         { name: 'id', type: 'integer' },
@@ -159,7 +159,7 @@ test('Spark SQL queries remote RDD-backed DataFrames', async () => {
       await spark.sql(
         'SELECT name, COUNT(*) AS total FROM remote_people GROUP BY name ORDER BY name',
       ).collect(),
-      [['Ada', 2n], ['Grace', 1n]],
+      [['User01', 2n], ['User14', 1n]],
     );
     assert.ok(workers.some((worker) => worker.completedTaskCount > 0));
   });
@@ -283,6 +283,19 @@ test('remote zipWithIndex counts partitions and assigns indices on workers', asy
   }, 1);
 });
 
+test('remote zipWithIndex skips the count pass for a single partition', async () => {
+  await withRemoteContext(async (context) => {
+    const evaluations = context.longAccumulator('evaluations');
+    const track = context.task((value) => {
+      evaluations.add(1n);
+      return value;
+    }, { evaluations });
+    const values = context.parallelize([4, 5], 1).map(track);
+    assert.deepEqual(await values.zipWithIndex().collect(), [[4, 0n], [5, 1n]]);
+    assert.equal(evaluations.value(), 2n);
+  }, 1);
+});
+
 test('remote zipWithUniqueId assigns partition-strided ids without a count job', async () => {
   await withRemoteContext(async (context, [worker]) => {
     const repeatPartition = context.task(async function* (partitionId) {
@@ -363,6 +376,15 @@ test('remote union and coalesce preserve parent partition execution on workers',
       [0, 10n], [0, 11n], [1, 12n], [1, 13n],
     ]);
     assert.equal(worker.completedTaskCount - unionTaskCount, 4);
+
+    const contextUnionTasks = worker.completedTaskCount;
+    assert.deepEqual(await context.union([
+      context.emptyRDD(), left, context.emptyRDD(), right, context.emptyRDD(),
+    ]).collect(), [
+      [0, 0n], [0, 1n], [1, 2n], [1, 3n],
+      [0, 10n], [0, 11n], [1, 12n], [1, 13n],
+    ]);
+    assert.equal(worker.completedTaskCount - contextUnionTasks, 4);
 
     const input = context.range(0n, 6n, 1n, 6)
       .mapPartitionsWithIndex(annotate);
@@ -587,6 +609,70 @@ test('remote countByValue combines value-equal object keys with a worker shuffle
   }, 1);
 });
 
+test('remote countByKey groups value-equal keys on workers', async () => {
+  await withRemoteContext(async (context, [worker]) => {
+    const startTaskCount = worker.completedTaskCount;
+    const counts = await context.parallelizePairs([
+      [{ region: 'north' }, 1],
+      [{ region: 'south' }, 2],
+      [{ region: 'north' }, 3],
+    ], 3).countByKey();
+    assert.deepEqual(
+      [...counts].map(([key, count]) => [key.region, count])
+        .sort(([left], [right]) => left.localeCompare(right)),
+      [['north', 2n], ['south', 1n]],
+    );
+    assert.equal(worker.completedTaskCount - startTaskCount, 6);
+  }, 1);
+});
+
+test('remote groupByKey combines values across worker partitions', async () => {
+  await withRemoteContext(async (context) => {
+    const size = 3_000;
+    const groups = await context.range(0, size, 1, 4)
+      .mapToPair(context.task((value) => ['key', value]))
+      .groupByKey(2)
+      .collect();
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0][1].length, size);
+    assert.equal(groups[0][1][0], 0);
+    assert.equal(groups[0][1].at(-1), size - 1);
+  }, 1);
+});
+
+test('remote file RDDs read whole files from the driver filesystem', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'spark-remote-files-'));
+  try {
+    const first = join(directory, 'a.txt');
+    const second = join(directory, 'b.txt');
+    await Promise.all([writeFile(first, 'alpha'), writeFile(second, 'beta')]);
+    await withRemoteContext(async (context, [worker]) => {
+      const startTaskCount = worker.completedTaskCount;
+      assert.deepEqual(await context.wholeTextFiles(directory, 2).collect(), [
+        [first, 'alpha'], [second, 'beta'],
+      ]);
+      const binary = await context.binaryFiles(directory, 2).collect();
+      assert.deepEqual(binary.map(([path, bytes]) => [path, [...bytes]]), [
+        [first, [...Buffer.from('alpha')]], [second, [...Buffer.from('beta')]],
+      ]);
+      assert.equal(worker.completedTaskCount - startTaskCount, 4);
+    }, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('remote collectAsMap uses value equality for serializable keys', async () => {
+  await withRemoteContext(async (context) => {
+    const result = await context.parallelizePairs([
+      [{ region: 'north' }, 1],
+      [{ region: 'south' }, 2],
+      [{ region: 'north' }, 3],
+    ], 3).collectAsMap();
+    assert.deepEqual([...result], [[{ region: 'north' }, 3], [{ region: 'south' }, 2]]);
+  });
+});
+
 test('remote reducers and aggregate sequence functions produce partition partials', async () => {
   await withRemoteContext(async (context, workers) => {
     const values = context.parallelize([1, 2, 3, 4, 5, 6, 7, 8], 4);
@@ -670,6 +756,60 @@ test('remote ordered actions merge bounded worker candidates', async () => {
   });
 });
 
+test('ordered actions honor comparators for undefined values in both execution modes', async () => {
+  await withRemoteContext(async (remote) => {
+    const local = new SparkContext(new SparkConf().setMaster('local[2]'));
+    try {
+      for (const context of [local, remote]) {
+        const values = context.parallelize([3, undefined, null, 2, 1], 2);
+        assert.deepEqual(await values.takeOrdered(5), [null, undefined, 1, 2, 3]);
+        assert.deepEqual(await values.top(5), [3, 2, 1, undefined, null]);
+        const descending = context.task((left, right) => {
+          if (left === undefined) return right === undefined ? 0 : -1;
+          if (right === undefined) return 1;
+          return right - left;
+        });
+        assert.deepEqual(
+          await context.parallelize([1, undefined, 3, 2], 2).takeOrdered(4, descending),
+          [undefined, 3, 2, 1],
+        );
+        assert.deepEqual(
+          await context.parallelizePairs([[undefined, 'u'], [3, '3'], [null, 'n'], [1, '1']], 2)
+            .sortByKey(true, 2).keys().collect(),
+          [null, undefined, 1, 3],
+        );
+      }
+    } finally {
+      await local.stop();
+    }
+  });
+});
+
+test('default ordering stays consistent across mixed types and worker partitions', async () => {
+  await withRemoteContext(async (remote) => {
+    const local = new SparkContext(new SparkConf().setMaster('local[2]'));
+    const expected = [null, undefined, false, true, -2, 2, 10, 1n, '11', '2', new Date(0)];
+    const inputs = [
+      [...expected].reverse(),
+      [...expected.slice(4), ...expected.slice(0, 4)],
+    ];
+    try {
+      for (const context of [local, remote]) {
+        for (const input of inputs) {
+          assert.deepEqual(await context.parallelize(input, 3).takeOrdered(input.length), expected);
+          assert.deepEqual(
+            await context.parallelizePairs(input.map((value) => [value, true]), 3)
+              .sortByKey(true, 3).keys().collect(),
+            expected,
+          );
+        }
+      }
+    } finally {
+      await local.stop();
+    }
+  });
+});
+
 test('remote pipe runs worker commands with task-wrapped callbacks and broadcasts', async () => {
   await withRemoteContext(async (context, [worker]) => {
     const prefix = context.broadcast('>');
@@ -677,7 +817,7 @@ test('remote pipe runs worker commands with task-wrapped callbacks and broadcast
       async (value, writeLine) => writeLine(`${prefix.value}${value.toUpperCase()}`),
       { prefix },
     );
-    const input = context.parallelize(['ada', 'grace', 'linus'], 2);
+    const input = context.parallelize(['user01', 'user14', 'linus'], 2);
     const startTaskCount = worker.completedTaskCount;
 
     assert.deepEqual(
@@ -686,7 +826,7 @@ test('remote pipe runs worker commands with task-wrapped callbacks and broadcast
         '-e',
         'process.stdin.pipe(process.stdout)',
       ], { printRDDElement: printElement, bufferSize: 1 }).collect(),
-      ['>ADA', '>GRACE', '>LINUS'],
+      ['>USER01', '>USER14', '>LINUS'],
     );
     assert.equal(worker.completedTaskCount - startTaskCount, 2);
     assert.equal(worker.broadcastUploadCount, 1);
@@ -1159,6 +1299,285 @@ test('remote shuffle blocks are removed after successful and failed actions', as
   }
 });
 
+test('remote shuffles recover lost map outputs on another worker', async () => {
+  await withRemoteContext(async (context, workers) => {
+    const originalFetch = globalThis.fetch;
+    const mapTasks = [];
+    let removal;
+    let lostShuffle;
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === '/v1/tasks' && options?.method === 'POST') {
+        const task = deserialize(Buffer.from(options.body));
+        if (task.shuffleOutput !== undefined) {
+          mapTasks.push({
+            shuffleId: task.shuffleOutput.shuffleId,
+            partitionId: task.partitionId,
+            attemptNumber: task.attemptNumber,
+            endpoint: url.origin,
+          });
+        }
+      }
+      const block = /^\/v1\/shuffles\/([^/]+)\/([^/]+)\/\d+\/\d+\/\d+$/u.exec(url.pathname);
+      if (block !== null) {
+        if (removal === undefined) {
+          lostShuffle = block[2];
+          removal = Promise.all(workers.map((worker) => originalFetch(
+            `${worker.url}/v1/shuffles/${block[1]}/${block[2]}`,
+            { method: 'DELETE', headers: { authorization: `Bearer ${authToken}` } },
+          ).then((response) => assert.equal(response.status, 204))));
+        }
+        await removal;
+      }
+      return originalFetch(input, options);
+    };
+    try {
+      const add = context.task((left, right) => left + right);
+      const result = await context.parallelizePairs([
+        ['a', 1], ['b', 2], ['a', 3], ['b', 4],
+      ], 4).reduceByKey(add, 2).repartition(3).collect();
+      assert.deepEqual(result.sort(([left], [right]) => left.localeCompare(right)), [
+        ['a', 4], ['b', 6],
+      ]);
+      assert.ok(removal);
+      const recovered = mapTasks.filter((task) =>
+        task.shuffleId === lostShuffle && task.attemptNumber > 0);
+      assert.ok(recovered.length > 0);
+      for (const task of recovered) {
+        const original = mapTasks.find((entry) => entry.shuffleId === lostShuffle &&
+          entry.partitionId === task.partitionId && entry.attemptNumber === 0);
+        assert.ok(original);
+        assert.notEqual(task.endpoint, original.endpoint);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+test('remote shuffles recover when a worker goes offline', async () => {
+  await withRemoteContext(async (context, workers) => {
+    const originalFetch = globalThis.fetch;
+    let closing;
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (/^\/v1\/shuffles\/[^/]+\/[^/]+\/\d+\/\d+\/\d+$/u.test(url.pathname)) {
+        if (closing === undefined) {
+          const worker = workers.find((entry) => new URL(entry.url).origin === url.origin);
+          assert.ok(worker);
+          closing = worker.close();
+        }
+        await closing;
+      }
+      return originalFetch(input, options);
+    };
+    try {
+      const add = context.task((left, right) => left + right);
+      const result = await context.parallelizePairs([
+        ['a', 1], ['b', 2], ['a', 3], ['b', 4],
+      ], 4).reduceByKey(add, 2).collect();
+      assert.ok(closing);
+      assert.deepEqual(result.sort(([left], [right]) => left.localeCompare(right)), [
+        ['a', 4], ['b', 6],
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+test('recomputed round-robin outputs retain their partition offsets', async () => {
+  await withRemoteContext(async (context, workers) => {
+    const originalFetch = globalThis.fetch;
+    let removal;
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const block = /^\/v1\/shuffles\/([^/]+)\/([^/]+)\/\d+\/\d+\/\d+$/u.exec(url.pathname);
+      if (block !== null) {
+        removal ??= Promise.all(workers.map((worker) => originalFetch(
+          `${worker.url}/v1/shuffles/${block[1]}/${block[2]}`,
+          { method: 'DELETE', headers: { authorization: `Bearer ${authToken}` } },
+        ).then((response) => assert.equal(response.status, 204))));
+        await removal;
+      }
+      return originalFetch(input, options);
+    };
+    try {
+      const result = await context.parallelize([5, 1, 4, 2, 3], 2)
+        .repartition(3).collectPartitions();
+      assert.deepEqual(result, [[5, 2], [1, 3], [4]]);
+      assert.ok(removal);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+test('round-robin recovery reports changed partition sizes', async () => {
+  await withRemoteContext(async (context, [worker]) => {
+    const originalFetch = globalThis.fetch;
+    let removal;
+    let recomputations = 0;
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const block = /^\/v1\/shuffles\/([^/]+)\/([^/]+)\/\d+\/\d+\/\d+$/u.exec(url.pathname);
+      if (block !== null) {
+        removal ??= originalFetch(`${worker.url}/v1/shuffles/${block[1]}/${block[2]}`, {
+          method: 'DELETE', headers: { authorization: `Bearer ${authToken}` },
+        });
+        await removal;
+      }
+      if (url.pathname === '/v1/tasks' && options?.method === 'POST') {
+        const task = deserialize(Buffer.from(options.body));
+        if (task.shuffleOutput?.partitionMode === 'roundRobin' && task.attemptNumber > 0) {
+          recomputations += 1;
+          const response = await originalFetch(input, options);
+          const payload = deserialize(Buffer.from(await response.arrayBuffer()));
+          payload.result[0] += 1;
+          return new Response(serialize(payload), {
+            status: response.status,
+            headers: { 'content-type': 'application/vnd.spark-typescript.task' },
+          });
+        }
+      }
+      return originalFetch(input, options);
+    };
+    try {
+      await assert.rejects(
+        context.parallelize([1, 2, 3], 1).repartition(2).collect(),
+        /changed its row count/,
+      );
+      assert.equal(recomputations, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }, 1);
+});
+
+test('remote shuffle recovery stops after the configured failure limit', async () => {
+  await withRemoteContext(async (context) => {
+    const originalFetch = globalThis.fetch;
+    const attempts = [];
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const block = /^\/v1\/shuffles\/[^/]+\/[^/]+\/\d+\/(\d+)\/\d+$/u.exec(url.pathname);
+      if (block !== null) {
+        attempts.push(Number(block[1]));
+        return new Response(null, { status: 404 });
+      }
+      return originalFetch(input, options);
+    };
+    try {
+      await assert.rejects(
+        context.parallelizePairs([['a', 1]], 1).partitionBy(1).collect(),
+        /returned HTTP 404/,
+      );
+      assert.deepEqual([...new Set(attempts)], [0, 1, 2, 3, 4]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }, 1);
+});
+
+test('remote argument errors retain their code and skip task retries', async () => {
+  await withRemoteContext(async (context) => {
+    const originalFetch = globalThis.fetch;
+    let submissions = 0;
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === '/v1/tasks' && options?.method === 'POST') submissions += 1;
+      return originalFetch(input, options);
+    };
+    try {
+      const invalidPartitioner = context.task(() => -1);
+      await assert.rejects(
+        context.parallelizePairs([['a', 1]], 1).partitionBy(1, invalidPartitioner).collect(),
+        (error) => error.code === 'INVALID_ARGUMENT',
+      );
+      assert.equal(submissions, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }, 1);
+});
+
+test('remote cleanup finishes when a worker stops responding', async () => {
+  await withRemoteContext(async (context) => {
+    const originalFetch = globalThis.fetch;
+    const originalTimeout = AbortSignal.timeout;
+    const timedOut = [];
+    AbortSignal.timeout = () => originalTimeout(30);
+    globalThis.fetch = async (input, options) => {
+      if (options?.method === 'DELETE') {
+        assert.ok(options.signal);
+        return new Promise((_, reject) => {
+          options.signal.addEventListener('abort', () => {
+            timedOut.push(new URL(input).pathname);
+            reject(options.signal.reason);
+          }, { once: true });
+        });
+      }
+      return originalFetch(input, options);
+    };
+    try {
+      const value = context.broadcast(2);
+      const multiply = context.task((number) => number * value.value, { value });
+      await context.parallelize([1], 1).map(multiply).repartition(1).count();
+      for (let index = 0; index < 100; index += 1) value.unpersist();
+      await context.stop();
+      assert.ok(timedOut.some((path) => path.startsWith('/v1/shuffles/')));
+      assert.ok(timedOut.some((path) => /^\/v1\/broadcasts\/[^/]+\/\d+$/u.test(path)));
+      assert.ok(timedOut.some((path) => /^\/v1\/broadcasts\/[^/]+$/u.test(path)));
+      assert.equal(timedOut.filter((path) => /^\/v1\/broadcasts\/[^/]+\/\d+$/u.test(path)).length, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+      AbortSignal.timeout = originalTimeout;
+    }
+  }, 1);
+});
+
+test('context stop waits for shuffle cleanup from actions and paused iterators', async () => {
+  for (const mode of ['action', 'iterator']) {
+    await withRemoteContext(async (context) => {
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = async (input, options) => {
+        if (options?.method === 'DELETE' && new URL(input).pathname.startsWith('/v1/shuffles/')) {
+          entered.resolve();
+          await release.promise;
+        }
+        return originalFetch(input, options);
+      };
+      let iterator;
+      let action;
+      try {
+        const shuffled = context.parallelizePairs([['a', 1]], 1).partitionBy(1);
+        if (mode === 'action') {
+          action = shuffled.collect();
+          void action.catch(() => undefined);
+        } else {
+          iterator = shuffled.toLocalIterator()[Symbol.asyncIterator]();
+          assert.deepEqual((await iterator.next()).value, ['a', 1]);
+          void context.stop();
+        }
+        await entered.promise;
+        let stopped = false;
+        const stopping = context.stop().then(() => { stopped = true; });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(stopped, false);
+        release.resolve();
+        await stopping;
+        if (action !== undefined) await Promise.allSettled([action]);
+        await iterator?.return?.();
+      } finally {
+        release.resolve();
+        globalThis.fetch = originalFetch;
+      }
+    }, 1);
+  }
+});
+
 test('remote foreach actions run callbacks on workers', async () => {
   const received = [];
   const receiver = createServer((request, response) => {
@@ -1381,6 +1800,106 @@ test('stopping a remote context clears worker broadcast caches', async () => {
   } finally {
     await Promise.all([firstContext.stop(), secondContext.stop()]);
     await worker.close();
+  }
+});
+
+test('unpersist releases worker broadcasts after active tasks and reloads them', async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let requests = 0;
+  const gate = createServer((_request, response) => {
+    requests += 1;
+    if (requests === 1) {
+      entered.resolve();
+      void release.promise.then(() => response.end());
+    } else {
+      response.end();
+    }
+  });
+  await new Promise((resolve) => gate.listen(0, '127.0.0.1', resolve));
+  const gateUrl = `http://127.0.0.1:${gate.address().port}`;
+  try {
+    await withRemoteContext(async (context, [worker]) => {
+      const lookup = context.broadcast(new Map([['key', 'value']]));
+      const read = context.task(async (key) => {
+        await (await fetch(gateUrl)).text();
+        return lookup.value.get(key);
+      }, { lookup, gateUrl });
+      const values = context.parallelize(['key'], 1).map(read);
+      const active = values.collect();
+      try {
+        await Promise.race([
+          entered.promise,
+          active.then(() => { throw new Error('Task finished before reaching the gate'); }),
+        ]);
+        assert.equal(worker.activeTaskCount, 1);
+        assert.equal(lookup.unpersist(), lookup);
+        const reloaded = values.collect();
+        release.resolve();
+        assert.deepEqual(await active, ['value']);
+        assert.deepEqual(await reloaded, ['value']);
+        assert.equal(worker.broadcastUploadCount, 2);
+        assert.equal(worker.cachedBroadcastCount, 1);
+
+        lookup.unpersist();
+        for (let attempt = 0; attempt < 200 && worker.cachedBroadcastCount !== 0; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+        assert.equal(worker.cachedBroadcastCount, 0);
+        assert.equal(lookup.value.get('key'), 'value');
+        assert.deepEqual(await values.collect(), ['value']);
+        assert.equal(worker.broadcastUploadCount, 3);
+      } finally {
+        release.resolve();
+      }
+    }, 1);
+  } finally {
+    release.resolve();
+    gate.closeAllConnections();
+    await new Promise((resolve) => gate.close(resolve));
+  }
+});
+
+test('concurrent context stops wait for worker cleanup', async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const worker = createServer((_request, response) => {
+    entered.resolve();
+    void release.promise.then(() => response.writeHead(204).end());
+  });
+  await new Promise((resolve) => worker.listen(0, '127.0.0.1', resolve));
+  const context = new SparkContext(new SparkConf()
+    .setMaster('remote')
+    .setExecutors([`http://127.0.0.1:${worker.address().port}`], authToken));
+  try {
+    const first = context.stop();
+    await entered.promise;
+    let finished = false;
+    const second = context.stop().then(() => { finished = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(finished, false);
+    release.resolve();
+    await Promise.all([first, second]);
+    assert.equal(finished, true);
+  } finally {
+    release.resolve();
+    await context.stop();
+    worker.closeAllConnections();
+    await new Promise((resolve) => worker.close(resolve));
+  }
+});
+
+test('concurrent worker closes wait for shuffle cleanup', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'spark-worker-close-'));
+  const worker = await SparkWorkerServer.start({ authToken, shuffleDirectory: directory });
+  try {
+    const first = worker.close();
+    await worker.close();
+    assert.deepEqual(await readdir(directory), []);
+    await first;
+  } finally {
+    await worker.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

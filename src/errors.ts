@@ -17,6 +17,12 @@ export class SparkError extends Error {
   }
 }
 
+export function isSparkErrorCode(value: unknown): value is SparkErrorCode {
+  return value === 'INVALID_ARGUMENT' || value === 'CONTEXT_STOPPED' ||
+    value === 'UNSUPPORTED_MASTER' || value === 'UNSUPPORTED_OPERATION' ||
+    value === 'EMPTY_RDD' || value === 'TASK_FAILED' || value === 'BROADCAST_DESTROYED';
+}
+
 export function invalidArgument(message: string): SparkError {
   return new SparkError('INVALID_ARGUMENT', message);
 }

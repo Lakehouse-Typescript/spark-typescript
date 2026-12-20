@@ -1,6 +1,7 @@
 import { serialize } from 'node:v8';
 import { invalidArgument } from './errors.js';
 import { SparkKeyMap } from './key-map.js';
+import { compareValues as compareKeys } from './ordering.js';
 import {
   iterate,
   TaskContext,
@@ -335,7 +336,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
           const buckets = emptyBuckets<K, V>(numPartitions);
           for (const local of localOutputs) {
             for (let target = 0; target < numPartitions; target += 1) {
-              buckets[target]!.push(...local[target]!);
+              for (const pair of local[target]!) buckets[target]!.push(pair);
             }
           }
           return buckets;
@@ -362,15 +363,15 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
   }
 
   groupByKey(numPartitions = Math.max(1, this.numPartitions)): PairRDD<K, readonly V[]> {
-    const createCombiner = this.context.isRemote
-      ? this.context.task((value: V) => [value] as V[])
-      : (value: V) => [value] as V[];
-    const mergeValue = this.context.isRemote
-      ? this.context.task((values: V[], value: V) => [...values, value])
-      : (values: V[], value: V) => [...values, value];
-    const mergeCombiners = this.context.isRemote
-      ? this.context.task((left: V[], right: V[]) => [...left, ...right])
-      : (left: V[], right: V[]) => [...left, ...right];
+    const createCombiner = taskIfRemote(this.context, (value: V) => [value]);
+    const mergeValue = taskIfRemote(this.context, (values: V[], value: V) => {
+      values.push(value);
+      return values;
+    });
+    const mergeCombiners = taskIfRemote(this.context, (left: V[], right: V[]) => {
+      for (const value of right) left.push(value);
+      return left;
+    });
     return this.combineByKey(
       createCombiner,
       mergeValue,
@@ -701,30 +702,42 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
       dependencies: [{ rdd: this as RDD<unknown>, kind: 'shuffle' }],
       computePartition: async function* (partitionId, evaluation) {
         const buckets = await evaluation.getOrCreate(shuffleKey, async () => {
-          const all: { readonly pair: Pair<K, V>; readonly order: number }[] = [];
-          let order = 0;
-          const input = await evaluation.collectPartitions(source);
-          for (const partition of input) {
-            for (const pair of partition) {
-              all.push({ pair, order });
-              order += 1;
-            }
+          let bounds: readonly K[] = [];
+          if (numPartitions > 1 && source.numPartitions > 0) {
+            const sample = createRangeSampler<K, V>(
+              source.context,
+              rangeSampleSize(numPartitions, source.numPartitions),
+              source.id ^ numPartitions,
+            );
+            const samples = await evaluation.runPartitions(source, (_index, rows) => sample(rows));
+            bounds = determineRangeBounds(samples, numPartitions, compare);
           }
-          const [sorted] = await evaluation.runTasks([0], () => {
-            const result = [...all];
-            result.sort((left, right) => {
-              const compared = compare(left.pair[0], right.pair[0]);
-              return (ascending ? compared : -compared) || left.order - right.order;
-            });
-            return result;
+          const partitions = await evaluation.runPartitions(source, async (_index, rows) => {
+            const local = new Map<number, Pair<K, V>[]>();
+            for await (const pair of rows) {
+              evaluation.signal.throwIfAborted();
+              if (!Array.isArray(pair) || pair.length !== 2) {
+                throw invalidArgument('sortByKey() input must contain key-value pairs');
+              }
+              const natural = rangePartition(pair[0], bounds, compare);
+              const target = ascending ? natural : numPartitions - natural - 1;
+              const bucket = local.get(target);
+              if (bucket === undefined) local.set(target, [pair]);
+              else bucket.push(pair);
+            }
+            return local;
           });
           const output = emptyBuckets<K, V>(numPartitions);
-          const sortedRows = sorted ?? [];
-          for (let index = 0; index < sortedRows.length; index += 1) {
-            const target = Math.floor(index * numPartitions / Math.max(1, sortedRows.length));
-            output[target]!.push(sortedRows[index]!.pair);
+          for (const partition of partitions) {
+            for (const [target, rows] of partition) {
+              for (const row of rows) output[target]!.push(row);
+            }
           }
-          return output;
+          return evaluation.runTasks(Array.from({ length: numPartitions }, (_, index) => index),
+            (target) => output[target]!.sort((left, right) => {
+              const compared = compareRangeKeys(compare, left[0], right[0]);
+              return ascending ? compared : -compared;
+            }));
         });
         yield* buckets[partitionId] ?? [];
       },
@@ -801,7 +814,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
           const output = emptyBuckets<K, V>(numPartitions);
           for (const local of localOutputs) {
             for (let target = 0; target < numPartitions; target += 1) {
-              output[target]!.push(...local[target]!);
+              for (const pair of local[target]!) output[target]!.push(pair);
             }
           }
           return evaluation.runTasks(
@@ -859,14 +872,17 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
 
   async collectAsMap(options: { readonly signal?: AbortSignal } = {}): Promise<Map<K, V>> {
     const values = await this.collect(options);
-    return new Map(values);
+    const result = new SparkKeyMap<K, V>();
+    for (const [key, value] of values) result.set(key, value);
+    return new Map(result);
   }
 
   async countByKey(options: { readonly signal?: AbortSignal } = {}): Promise<Map<K, bigint>> {
     const addCounts = this.context.isRemote
       ? this.context.task((left: bigint, right: bigint) => left + right)
       : (left: bigint, right: bigint) => left + right;
-    const counts = await this.mapValues(() => 1n)
+    const ones = taskIfRemote(this.context, (): bigint => 1n);
+    const counts = await this.mapValues(ones)
       .reduceByKey(addCounts)
       .collect(options);
     return new Map(counts);
@@ -879,6 +895,100 @@ function taskIfRemote<F extends Function>(
   captures?: Readonly<Record<string, unknown>>,
 ): F {
   return context.isRemote ? context.task(fn, captures) : fn;
+}
+
+interface RangeSample<K> {
+  readonly count: number;
+  readonly sample: readonly K[];
+}
+
+function rangeSampleSize(numPartitions: number, inputPartitions: number): number {
+  return Math.max(1, Math.ceil(3 * Math.min(20 * numPartitions, 10_000) / inputPartitions));
+}
+
+function createRangeSampler<K, V>(
+  context: SparkContext,
+  sampleSizePerPartition: number,
+  seed: number,
+): (rows: AsyncIterable<Pair<K, V>>) => Promise<RangeSample<K>[]> {
+  const sampleTask = async (rows: AsyncIterable<Pair<K, V>>) => {
+    const sample: K[] = [];
+    let count = 0;
+    let state = (seed ^ Math.imul(TaskContext.get().partitionId + 1, 0x9e3779b9)) | 0;
+    if (state === 0) state = 0x6d2b79f5;
+    const random = (): number => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return (state >>> 0) / 0x1_0000_0000;
+    };
+    for await (const pair of rows) {
+      if (!Array.isArray(pair) || pair.length !== 2) {
+        throw new TypeError('sortByKey() sampling input must contain key-value pairs');
+      }
+      count += 1;
+      if (sample.length < sampleSizePerPartition) {
+        sample.push(pair[0]);
+      } else {
+        const index = Math.floor(random() * count);
+        if (index < sampleSizePerPartition) sample[index] = pair[0];
+      }
+    }
+    return [{ count, sample }];
+  };
+  return taskIfRemote(context, sampleTask, { sampleSizePerPartition, seed });
+}
+
+function compareRangeKeys<K>(compare: (left: K, right: K) => number, left: K, right: K): number {
+  const result = compare(left, right);
+  if (typeof result !== 'number' || !Number.isFinite(result)) {
+    throw invalidArgument('sortByKey() comparator must return a finite number');
+  }
+  return result;
+}
+
+function rangePartition<K>(key: K, bounds: readonly K[], compare: (left: K, right: K) => number): number {
+  let lower = 0;
+  let upper = bounds.length;
+  while (lower < upper) {
+    const middle = Math.floor((lower + upper) / 2);
+    if (compareRangeKeys(compare, key, bounds[middle]!) > 0) lower = middle + 1;
+    else upper = middle;
+  }
+  return lower;
+}
+
+function determineRangeBounds<K>(
+  samples: readonly (readonly RangeSample<K>[])[],
+  numPartitions: number,
+  compare: (left: K, right: K) => number,
+): K[] {
+  const candidates: { readonly key: K; readonly weight: number }[] = [];
+  for (const partition of samples) {
+    for (const { count, sample } of partition) {
+      if (sample.length === 0) continue;
+      const weight = count / sample.length;
+      for (const key of sample) candidates.push({ key, weight });
+    }
+  }
+  candidates.sort((left, right) => compareRangeKeys(compare, left.key, right.key));
+  const totalWeight = candidates.reduce((total, candidate) => total + candidate.weight, 0);
+  const bounds: K[] = [];
+  if (totalWeight === 0) return bounds;
+
+  const step = totalWeight / numPartitions;
+  let target = step;
+  let cumulativeWeight = 0;
+  for (const candidate of candidates) {
+    cumulativeWeight += candidate.weight;
+    if (cumulativeWeight >= target && (bounds.length === 0 ||
+      compareRangeKeys(compare, candidate.key, bounds[bounds.length - 1]!) > 0)) {
+      bounds.push(candidate.key);
+      target += step;
+      if (bounds.length === numPartitions - 1) break;
+    }
+  }
+  return bounds;
 }
 
 function createRemoteSortByKeyPlanProvider<K, V>(
@@ -904,89 +1014,34 @@ function createRemoteSortByKeyPlanProvider<K, V>(
   const preparedKey = Symbol('remote-sort-by-key');
   return async (partitionId, evaluation) => {
     const prepared = await evaluation.getOrCreate(preparedKey, async () => {
-      const rangeBounds: K[] = [];
+      let rangeBounds: K[] = [];
       if (numPartitions > 1 && source.numPartitions > 0) {
-        const totalSampleSize = Math.min(20 * numPartitions, 10_000);
-        const sampleSizePerPartition = Math.max(
-          1,
-          Math.ceil(3 * totalSampleSize / source.numPartitions),
+        const sampleTask = createRangeSampler<K, V>(
+          context,
+          rangeSampleSize(numPartitions, source.numPartitions),
+          source.id ^ numPartitions,
         );
-        const seed = source.id ^ numPartitions;
-        const sampleTask = context.task(async (rows: AsyncIterable<Pair<K, V>>) => {
-          const sample: K[] = [];
-          let count = 0;
-          let state = (seed ^ Math.imul(TaskContext.get().partitionId + 1, 0x9e3779b9)) | 0;
-          if (state === 0) state = 0x6d2b79f5;
-          const random = (): number => {
-            state ^= state << 13;
-            state ^= state >>> 17;
-            state ^= state << 5;
-            return (state >>> 0) / 0x1_0000_0000;
-          };
-          for await (const pair of rows) {
-            if (!Array.isArray(pair) || pair.length !== 2) {
-              throw invalidArgument('sortByKey() sampling input must contain key-value pairs');
-            }
-            count += 1;
-            if (sample.length < sampleSizePerPartition) {
-              sample.push(pair[0]);
-            } else {
-              const index = Math.floor(random() * count);
-              if (index < sampleSizePerPartition) sample[index] = pair[0];
-            }
-          }
-          return [{ count, sample }];
-        }, { sampleSizePerPartition, seed });
         const sampled = await evaluation.collectPartitions(
           source.mapPartitions(sampleTask),
         );
-        const candidates: { readonly key: K; readonly weight: number }[] = [];
-        for (const partition of sampled) {
-          for (const { count, sample } of partition) {
-            if (sample.length === 0) continue;
-            const weight = count / sample.length;
-            for (const key of sample) candidates.push({ key, weight });
-          }
-        }
-        const compareChecked = (left: K, right: K): number => {
-          const result = compareRemote(left, right);
-          if (typeof result !== 'number' || !Number.isFinite(result)) {
-            throw invalidArgument('sortByKey() comparator must return a finite number');
-          }
-          return result;
-        };
-        candidates.sort((left, right) => compareChecked(left.key, right.key));
-        const totalWeight = candidates.reduce((total, candidate) =>
-          total + candidate.weight, 0);
-        if (totalWeight > 0) {
-          const step = totalWeight / numPartitions;
-          let target = step;
-          let cumulativeWeight = 0;
-          let previousBound: K | undefined;
-          let hasPreviousBound = false;
-          for (const candidate of candidates) {
-            cumulativeWeight += candidate.weight;
-            if (cumulativeWeight >= target &&
-              (!hasPreviousBound || compareChecked(candidate.key, previousBound!) > 0)) {
-              rangeBounds.push(candidate.key);
-              previousBound = candidate.key;
-              hasPreviousBound = true;
-              target += step;
-              if (rangeBounds.length === numPartitions - 1) break;
-            }
-          }
-        }
+        rangeBounds = determineRangeBounds(sampled, numPartitions, compareRemote);
       }
       const partitioner = context.task(
         (key: K, partitionCount: number) => {
-          let naturalPartition = 0;
-          while (naturalPartition < rangeBounds.length &&
-            compare(key, rangeBounds[naturalPartition]!) > 0) {
-            naturalPartition += 1;
+          let lower = 0;
+          let upper = rangeBounds.length;
+          while (lower < upper) {
+            const middle = Math.floor((lower + upper) / 2);
+            const compared = compare(key, rangeBounds[middle]!);
+            if (!Number.isFinite(compared)) {
+              throw new TypeError('sortByKey() comparator must return a finite number');
+            }
+            if (compared > 0) lower = middle + 1;
+            else upper = middle;
           }
           return ascending
-            ? naturalPartition
-            : partitionCount - naturalPartition - 1;
+            ? lower
+            : partitionCount - lower - 1;
         },
         {
           rangeBounds,
@@ -1079,7 +1134,8 @@ function copySampleFractions<K>(
   return rates;
 }
 
-function createExactSampleSelections<K>(
+/** @internal */
+export function createExactSampleSelections<K>(
   partitionCounts: readonly (readonly Pair<K, bigint>[])[],
   rates: SparkKeyMap<K, number>,
   withReplacement: boolean,
@@ -1178,7 +1234,8 @@ function createExactSampleSelections<K>(
   return selections;
 }
 
-function exactSampleCount(total: bigint, fraction: number): number {
+/** @internal */
+export function exactSampleCount(total: bigint, fraction: number): number {
   let sampleCount: bigint;
   if (total <= BigInt(Number.MAX_SAFE_INTEGER)) {
     sampleCount = BigInt(Math.ceil(Number(total) * fraction));
@@ -1314,40 +1371,4 @@ function validateTargetPartition(target: number, numPartitions: number): void {
       `Partitioner returned ${target}; expected an index from 0 to ${numPartitions - 1}`,
     );
   }
-}
-
-function cloneSeed<T>(seed: T): T {
-  if (seed === undefined || seed === null || typeof seed !== 'object') return seed;
-  return structuredClone(seed);
-}
-
-function compareKeys(left: unknown, right: unknown): number {
-  if (Object.is(left, right)) return 0;
-  if (left === null || left === undefined) return -1;
-  if (right === null || right === undefined) return 1;
-  if (typeof left === 'number' && typeof right === 'number') {
-    if (Number.isNaN(left)) return Number.isNaN(right) ? 0 : 1;
-    if (Number.isNaN(right)) return -1;
-    if (left === 0 && right === 0) {
-      if (Object.is(left, right)) return 0;
-      return Object.is(left, -0) ? -1 : 1;
-    }
-    return left < right ? -1 : 1;
-  }
-  if (typeof left === 'bigint' && typeof right === 'bigint') {
-    return left < right ? -1 : 1;
-  }
-  if (typeof left === 'string' && typeof right === 'string') {
-    return left < right ? -1 : 1;
-  }
-  if (left instanceof Date && right instanceof Date) {
-    const leftTime = left.getTime();
-    const rightTime = right.getTime();
-    if (Number.isNaN(leftTime)) return Number.isNaN(rightTime) ? 0 : 1;
-    if (Number.isNaN(rightTime)) return -1;
-    return leftTime < rightTime ? -1 : leftTime > rightTime ? 1 : 0;
-  }
-  const leftText = String(left);
-  const rightText = String(right);
-  return leftText < rightText ? -1 : leftText > rightText ? 1 : 0;
 }

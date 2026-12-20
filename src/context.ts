@@ -9,6 +9,7 @@ import { Broadcast } from './broadcast.js';
 import { SparkConf } from './conf.js';
 import { DoubleAccumulator, LongAccumulator } from './accumulator.js';
 import {
+  isSparkErrorCode,
   SparkError,
   invalidArgument,
 } from './errors.js';
@@ -17,6 +18,8 @@ import {
   EvaluationContext,
   nextWithSignal,
   TaskContext,
+  TaskScheduler,
+  waitWithSignal,
 } from './execution.js';
 import type {
   MaybePromise,
@@ -29,6 +32,8 @@ import { RDD } from './rdd.js';
 import type { PartitionCompute, RDDDependency } from './rdd.js';
 import { PairRDD } from './pair-rdd.js';
 import type { Pair } from './pair-rdd.js';
+import { isShuffleFetchFailure, ShuffleFetchError } from './shuffle-fetch.js';
+import type { ShuffleFetchFailure } from './shuffle-fetch.js';
 import { INTERNAL_FACTORY_TOKEN, isInternalFactoryToken } from './internal.js';
 import {
   createCoordinatorPlanProvider,
@@ -38,6 +43,8 @@ import {
   getRemoteBroadcastCaptures,
   selectRemotePartition,
 } from './remote.js';
+
+const remoteCleanupTimeoutMs = 5_000;
 import type {
   RemoteAccumulatorCapture,
   RemoteBroadcastCapture,
@@ -58,6 +65,14 @@ interface ManagedBroadcast {
   _destroyFromContext(): void;
 }
 
+interface RemoteTaskAttempt {
+  readonly jobId: number;
+  readonly stageId: number;
+  readonly partitionId: number;
+  readonly attemptNumber: number;
+  readonly signal: AbortSignal;
+}
+
 /** Coordinates local RDD creation and action execution. */
 export class SparkContext {
   readonly conf: SparkConf;
@@ -66,6 +81,7 @@ export class SparkContext {
   readonly defaultParallelism: number;
   readonly defaultMinPartitions: number;
   readonly #maxTaskConcurrency: number;
+  readonly #taskScheduler: TaskScheduler;
   readonly #maxTaskFailures: number;
   readonly #executorUrls: readonly string[];
   readonly #executorToken: string | undefined;
@@ -74,12 +90,18 @@ export class SparkContext {
   readonly #broadcasts = new Set<ManagedBroadcast>();
   readonly #remoteBroadcastValues = new Map<number, unknown>();
   readonly #broadcastUploads = new Map<string, Promise<void>>();
+  readonly #broadcastUses = new Map<string, Set<Promise<void>>>();
+  readonly #broadcastDeletes = new Map<string, Promise<void>>();
   readonly #broadcastCleanup = new Set<Promise<void>>();
   readonly #accumulators = new Map<number, TaskAccumulator>();
   readonly #accumulatorKinds = new Map<number, RemoteAccumulatorCapture['__sparkAccumulator']>();
   readonly #accumulatorCaptures = new WeakMap<object, RemoteAccumulatorCapture>();
-  readonly #checkpointing = new Set<number>();
+  readonly #checkpointing = new Map<number, Promise<void>>();
+  readonly #remoteShuffles = new Map<string, (failure: ShuffleFetchFailure) => Promise<boolean>>();
+  readonly #activeJobs = new Set<Promise<unknown>>();
+  readonly #activeIterators = new Set<EvaluationContext>();
   #stopped = false;
+  #stopPromise: Promise<void> | undefined;
   #checkpointDirectory: string | undefined;
   #nextRdd = 0;
   #nextJob = 0;
@@ -108,6 +130,7 @@ export class SparkContext {
       : availableParallelism();
     const masterOptions = resolveMaster(this.master, fallbackParallelism);
     this.#maxTaskConcurrency = masterOptions.parallelism;
+    this.#taskScheduler = new TaskScheduler(this.#maxTaskConcurrency);
     const configured = this.conf.getInt(
       'spark.default.parallelism',
       this.#maxTaskConcurrency,
@@ -242,21 +265,44 @@ export class SparkContext {
       offsets.push(offset);
       offset += rdd.numPartitions;
     }
+    const parentForPartition = (partitionId: number): { readonly rdd: RDD<T>; readonly index: number } => {
+      for (let index = parents.length - 1; index >= 0; index -= 1) {
+        const rdd = parents[index]!;
+        const start = offsets[index]!;
+        if (partitionId >= start && partitionId < start + rdd.numPartitions) {
+          return { rdd, index: partitionId - start };
+        }
+      }
+      throw invalidArgument(`Union partition ${partitionId} is invalid`);
+    };
+    const remotePlan: RemoteRDDPlanProvider | undefined = this.isRemote
+      ? async (partitionId, evaluation) => {
+          const { rdd, index } = parentForPartition(partitionId);
+          const plan = await rdd._remotePlanFor(index, evaluation);
+          if (plan === undefined) {
+            throw new SparkError('UNSUPPORTED_OPERATION', 'Remote union input has no worker plan');
+          }
+          return {
+            source: {
+              kind: 'union',
+              parent: selectRemotePartition(plan, index),
+              parentPartitionId: index,
+              outputPartitionId: partitionId,
+            },
+            operations: [],
+          };
+        }
+      : undefined;
     return this._createRDD(
       INTERNAL_FACTORY_TOKEN,
       'UnionRDD',
       numPartitions,
       parents.map((rdd) => ({ rdd: rdd as RDD<unknown>, kind: 'narrow' })),
       async function* (partitionId, evaluation) {
-        for (let index = parents.length - 1; index >= 0; index -= 1) {
-          const parent = parents[index]!;
-          const start = offsets[index]!;
-          if (partitionId >= start && partitionId < start + parent.numPartitions) {
-            yield* parent.computePartition(partitionId - start, evaluation);
-            return;
-          }
-        }
+        const { rdd, index } = parentForPartition(partitionId);
+        yield* rdd.computePartition(index, evaluation);
       },
+      remotePlan,
     );
   }
 
@@ -357,61 +403,54 @@ export class SparkContext {
     path: string,
     minPartitions = this.defaultMinPartitions,
   ): PairRDD<string, string> {
-    this.#assertActive();
-    validateInputPath(path);
-    validatePartitionCount(minPartitions);
-    const source = resolve(path);
-    const key = Symbol('wholeTextFiles');
-    const paths = this._createRDD(
-      INTERNAL_FACTORY_TOKEN,
-      'WholeTextFilesRDD',
+    return this.#filePairs(
+      path,
       minPartitions,
-      [],
-      async function* (partitionId, evaluation) {
-        const files = await evaluation.getOrCreate(key, async () =>
-          listInputFiles(source),
-        );
-        const start = Math.floor(partitionId * files.length / minPartitions);
-        const end = Math.floor((partitionId + 1) * files.length / minPartitions);
-        yield* files.slice(start, end);
-      },
+      'WholeTextFilesRDD',
+      (file, signal) => readFile(file, { encoding: 'utf8', signal }),
     );
-    return paths.mapToPair(async (file) => [
-      file,
-      await readFile(file, {
-        encoding: 'utf8',
-        signal: TaskContext.get().signal,
-      }),
-    ] as const);
   }
 
   binaryFiles(
     path: string,
     minPartitions = this.defaultMinPartitions,
   ): PairRDD<string, Uint8Array> {
+    return this.#filePairs<Uint8Array>(
+      path,
+      minPartitions,
+      'BinaryFilesRDD',
+      (file, signal) => readFile(file, { signal }),
+    );
+  }
+
+  #filePairs<T>(
+    path: string,
+    minPartitions: number,
+    name: string,
+    read: (file: string, signal: AbortSignal) => Promise<T>,
+  ): PairRDD<string, T> {
     this.#assertActive();
     validateInputPath(path);
     validatePartitionCount(minPartitions);
     const source = resolve(path);
-    const key = Symbol('binaryFiles');
-    const paths = this._createRDD(
-      INTERNAL_FACTORY_TOKEN,
-      'BinaryFilesRDD',
-      minPartitions,
-      [],
-      async function* (partitionId, evaluation) {
+    const key = Symbol(name);
+    return this._createPairRDD(INTERNAL_FACTORY_TOKEN, {
+      name,
+      numPartitions: minPartitions,
+      dependencies: [],
+      computePartition: async function* (partitionId, evaluation) {
         const files = await evaluation.getOrCreate(key, async () =>
           listInputFiles(source),
         );
         const start = Math.floor(partitionId * files.length / minPartitions);
         const end = Math.floor((partitionId + 1) * files.length / minPartitions);
-        yield* files.slice(start, end);
+        for (let index = start; index < end; index += 1) {
+          evaluation.signal.throwIfAborted();
+          const file = files[index]!;
+          yield [file, await read(file, evaluation.signal)] as const;
+        }
       },
-    );
-    return paths.mapToPair(async (file) => [
-      file,
-      await readFile(file, { signal: TaskContext.get().signal }),
-    ] as const);
+    });
   }
 
   emptyRDD<T = never>(numSlices = 0): RDD<T> {
@@ -463,12 +502,13 @@ export class SparkContext {
         this.#remoteBroadcastValues.delete(id);
         this.#scheduleRemoteBroadcastDelete(id);
       },
+      () => this.#scheduleRemoteBroadcastDelete(id),
     );
     this.#broadcasts.add(broadcast);
     return broadcast;
   }
 
-  async runJob<T, U>(
+  runJob<T, U>(
     rdd: RDD<T>,
     process: (
       taskContext: TaskContext,
@@ -476,6 +516,23 @@ export class SparkContext {
     ) => MaybePromise<U>,
     partitions?: readonly number[],
     options: RunJobOptions = {},
+  ): Promise<U[]> {
+    const job = this.#runJob(rdd, process, partitions, options, true);
+    this.#activeJobs.add(job);
+    const remove = (): void => { this.#activeJobs.delete(job); };
+    void job.then(remove, remove);
+    return job;
+  }
+
+  async #runJob<T, U>(
+    rdd: RDD<T>,
+    process: (
+      taskContext: TaskContext,
+      values: AsyncIterable<T>,
+    ) => MaybePromise<U>,
+    partitions: readonly number[] | undefined,
+    options: RunJobOptions,
+    checkpointAfterJob: boolean,
   ): Promise<U[]> {
     this.#assertActive();
     if (rdd.context !== this) {
@@ -505,6 +562,7 @@ export class SparkContext {
       jobId,
       parallelism: this.#maxTaskConcurrency,
       maxFailures: this.#maxTaskFailures,
+      scheduler: this.#taskScheduler,
       stageId: plan.resultStageId,
       stageForRDD,
       signal,
@@ -520,7 +578,9 @@ export class SparkContext {
         ),
       })),
     });
-    await this._checkpointMarkedRdds(rdd as RDD<unknown>, signal);
+    if (checkpointAfterJob) {
+      await this._checkpointMarkedRdds(rdd as RDD<unknown>, signal);
+    }
     return results;
   }
 
@@ -551,31 +611,35 @@ export class SparkContext {
       readonly signal: AbortSignal;
     },
     shuffleOutput: RemoteShuffleOutputDescriptor,
+    excludedEndpoint?: string,
   ): Promise<RemoteShuffleMapOutput> {
     const result = await this.#runRemoteTask<unknown>(
       token,
       plan,
       task,
       shuffleOutput,
+      excludedEndpoint,
     );
+    const recordCount = result.result[0];
+    if (shuffleOutput.partitionMode === 'roundRobin' &&
+      (result.result.length !== 1 || typeof recordCount !== 'number' ||
+        !Number.isSafeInteger(recordCount) || recordCount < 0)) {
+      throw new SparkError('TASK_FAILED', 'Executor returned an invalid shuffle row count');
+    }
     return {
       endpoint: result.endpoint,
       mapPartitionId: task.partitionId,
       attemptNumber: task.attemptNumber,
+      ...(shuffleOutput.partitionMode === 'roundRobin' ? { recordCount: recordCount as number } : {}),
     };
   }
 
   async #runRemoteTask<T>(
     token: symbol,
     plan: RemoteRDDPlan,
-    task: {
-      readonly jobId: number;
-      readonly stageId: number;
-      readonly partitionId: number;
-      readonly attemptNumber: number;
-      readonly signal: AbortSignal;
-    },
+    task: RemoteTaskAttempt,
     shuffleOutput?: RemoteShuffleOutputDescriptor,
+    excludedEndpoint?: string,
   ): Promise<{ readonly endpoint: string; readonly result: T[] }> {
     if (!isInternalFactoryToken(token)) {
       throw invalidArgument('Remote tasks are created by SparkContext');
@@ -584,9 +648,11 @@ export class SparkContext {
     if (!this.isRemote || this.#executorToken === undefined) {
       throw invalidArgument('Remote task execution requires spark.master=remote');
     }
-    const endpoint = this.#executorUrls[this.#nextExecutor % this.#executorUrls.length]!;
-    this.#nextExecutor += 1;
-    const url = new URL('v1/tasks', `${endpoint}/`).toString();
+    let endpoint: string;
+    do {
+      endpoint = this.#executorUrls[this.#nextExecutor % this.#executorUrls.length]!;
+      this.#nextExecutor += 1;
+    } while (endpoint === excludedEndpoint && this.#executorUrls.length > 1);
     const remotePlan = selectRemotePartition(plan, task.partitionId);
     const shuffleFunctionDescriptors = [
       ...(shuffleOutput?.partitioner === undefined ? [] : [shuffleOutput.partitioner]),
@@ -597,8 +663,36 @@ export class SparkContext {
             shuffleOutput.mapSideCombine.mergeValue,
           ]),
     ];
+    const captures = getRemoteBroadcastCaptures(remotePlan, shuffleFunctionDescriptors);
+    for (;;) {
+      task.signal.throwIfAborted();
+      const release = this.#retainRemoteBroadcasts(endpoint, captures);
+      let failure: unknown;
+      try {
+        return await this.#sendRemoteTask<T>(endpoint, task, remotePlan, shuffleOutput, captures);
+      } catch (error) {
+        failure = error;
+      } finally {
+        release();
+      }
+      if (failure instanceof ShuffleFetchError) {
+        const recover = this.#remoteShuffles.get(failure.failure.shuffleId);
+        if (recover !== undefined && await recover(failure.failure)) continue;
+      }
+      throw failure;
+    }
+  }
+
+  async #sendRemoteTask<T>(
+    endpoint: string,
+    task: RemoteTaskAttempt,
+    remotePlan: RemoteRDDPlan,
+    shuffleOutput: RemoteShuffleOutputDescriptor | undefined,
+    captures: readonly RemoteBroadcastCapture[],
+  ): Promise<{ readonly endpoint: string; readonly result: T[] }> {
+    const url = new URL('v1/tasks', `${endpoint}/`).toString();
     await Promise.all(
-      getRemoteBroadcastCaptures(remotePlan, shuffleFunctionDescriptors).map((capture) =>
+      captures.map((capture) =>
         this.#ensureRemoteBroadcast(endpoint, capture, task.signal)),
     );
     const body = serialize({
@@ -634,12 +728,22 @@ export class SparkContext {
     const payload = deserialize(Buffer.from(await response.arrayBuffer())) as {
       readonly ok?: boolean;
       readonly result?: T[];
-      readonly error?: { readonly message?: string };
+      readonly error?: {
+        readonly message?: string;
+        readonly code?: unknown;
+        readonly shuffleFetch?: unknown;
+      };
       readonly accumulatorUpdates?: readonly RemoteAccumulatorUpdate[];
     };
     if (!response.ok || payload.ok !== true || !Array.isArray(payload.result)) {
+      if (isShuffleFetchFailure(payload.error?.shuffleFetch)) {
+        throw new ShuffleFetchError(
+          payload.error.shuffleFetch,
+          payload.error?.message ?? 'Shuffle block is unavailable',
+        );
+      }
       throw new SparkError(
-        'TASK_FAILED',
+        isSparkErrorCode(payload.error?.code) ? payload.error.code : 'TASK_FAILED',
         `Executor ${endpoint} failed: ${payload.error?.message ?? `HTTP ${response.status}`}`,
       );
     }
@@ -676,9 +780,23 @@ export class SparkContext {
     rdd: RDD<T>,
     options: RunJobOptions = {},
   ): AsyncGenerator<T, void, unknown> {
+    for await (const rows of this.iteratePartitionBatches(rdd, options)) {
+      yield* rows;
+    }
+  }
+
+  /** @internal */
+  async *iteratePartitionBatches<T>(
+    rdd: RDD<T>,
+    options: RunJobOptions = {},
+    maxRecords?: number,
+  ): AsyncGenerator<readonly T[], void, unknown> {
     this.#assertActive();
     if (rdd.context !== this) {
       throw invalidArgument('RDD belongs to a different SparkContext');
+    }
+    if (maxRecords !== undefined && (!Number.isSafeInteger(maxRecords) || maxRecords < 0)) {
+      throw invalidArgument('Record limit must be a non-negative safe integer');
     }
     const parentSignal = options.signal === undefined
       ? this.#stopController.signal
@@ -691,22 +809,41 @@ export class SparkContext {
     const evaluation = new EvaluationContext(this, jobId, signal, {
       parallelism: this.#maxTaskConcurrency,
       maxFailures: this.#maxTaskFailures,
+      scheduler: this.#taskScheduler,
       stageForRDD: createStageResolver(plan),
       onTaskFailure: (error) => iteratorController.abort(error),
     });
+    this.#activeIterators.add(evaluation);
     let completed = false;
+    let emitted = 0;
     try {
+      signal.throwIfAborted();
       for (let partitionId = 0; partitionId < rdd.numPartitions; partitionId += 1) {
         signal.throwIfAborted();
+        const limit = maxRecords === undefined ? undefined : maxRecords - emitted;
+        if (limit === 0) break;
+        let partitionRdd = rdd;
+        if (this.isRemote && limit !== undefined) {
+          const takePartition = this.task(async function* (values: AsyncIterable<T>) {
+            let taken = 0;
+            for await (const value of values) {
+              TaskContext.get().signal.throwIfAborted();
+              yield value;
+              taken += 1;
+              if (taken >= limit) return;
+            }
+          }, { limit });
+          partitionRdd = rdd.mapPartitions(takePartition);
+        }
         const rows = await runTaskWithRetries({
           task: {
             partitionId,
             stageId: plan.resultStageId,
-            run: async (_taskContext, taskEvaluation) =>
-              collectAsync(
-                rdd.computePartition(partitionId, taskEvaluation),
-                signal,
-              ),
+            run: async (_taskContext, taskEvaluation) => {
+              const values = partitionRdd.computePartition(partitionId, taskEvaluation);
+              if (limit === undefined) return collectAsync(values, signal);
+              return collectUpTo(values, limit, signal);
+            },
           },
           jobId,
           stageId: plan.resultStageId,
@@ -714,7 +851,11 @@ export class SparkContext {
           signal,
           evaluation,
         });
-        yield* rows;
+        emitted += rows.length;
+        const reachedLimit = maxRecords !== undefined && emitted >= maxRecords;
+        if (reachedLimit) completed = true;
+        yield rows;
+        if (reachedLimit) return;
       }
       completed = true;
     } finally {
@@ -726,6 +867,7 @@ export class SparkContext {
         try {
           await evaluation.cleanup();
         } finally {
+          this.#activeIterators.delete(evaluation);
           iteratorController.abort();
         }
       }
@@ -748,48 +890,64 @@ export class SparkContext {
     visit(root);
 
     for (const rdd of candidates) {
-      signal.throwIfAborted();
-      if (this.#checkpointing.has(rdd.id)) continue;
-      const base = this.#checkpointDirectory;
-      if (base === undefined) {
-        throw invalidArgument(
-          'Set a checkpoint directory with SparkContext.setCheckpointDir() before running a checkpointed RDD',
-        );
-      }
-      const directory = join(base, `rdd-${rdd.id}-${randomUUID()}`);
-      this.#checkpointing.add(rdd.id);
-      const pendingWrites = new Set<Promise<void>>();
-      try {
-        await mkdir(base, { recursive: true });
-        await mkdir(directory);
-        await this.runJob(
-          rdd,
-          async (taskContext, values) => {
-            const write = rdd._writeCheckpointPartition(
-              directory,
-              taskContext,
-              values,
-            );
-            pendingWrites.add(write);
-            try {
-              await write;
-            } finally {
-              pendingWrites.delete(write);
-            }
-          },
-          undefined,
-          { signal },
-        );
+      while (rdd._checkpointIsRequested()) {
         signal.throwIfAborted();
-        await writeFile(join(directory, '_SUCCESS'), '', { flag: 'wx' });
-        rdd._markCheckpointed(directory);
-      } catch (error) {
-        await Promise.allSettled(pendingWrites);
-        await rm(directory, { recursive: true, force: true });
-        throw error;
-      } finally {
-        this.#checkpointing.delete(rdd.id);
+        const existing = this.#checkpointing.get(rdd.id);
+        if (existing !== undefined) {
+          try {
+            await waitWithSignal(existing, signal);
+          } catch {
+            // A different action may have cancelled the write. Retry with this signal.
+            signal.throwIfAborted();
+          }
+          continue;
+        }
+        const base = this.#checkpointDirectory;
+        if (base === undefined) {
+          throw invalidArgument(
+            'Set a checkpoint directory with SparkContext.setCheckpointDir() before running a checkpointed RDD',
+          );
+        }
+        const pending: Promise<void> = this.#writeCheckpoint(rdd, base, signal).finally(() => {
+          if (this.#checkpointing.get(rdd.id) === pending) {
+            this.#checkpointing.delete(rdd.id);
+          }
+        });
+        this.#checkpointing.set(rdd.id, pending);
+        await pending;
       }
+    }
+  }
+
+  async #writeCheckpoint(rdd: RDD<unknown>, base: string, signal: AbortSignal): Promise<void> {
+    const directory = join(base, `rdd-${rdd.id}-${randomUUID()}`);
+    const pendingWrites = new Set<Promise<void>>();
+    try {
+      await mkdir(base, { recursive: true });
+      await mkdir(directory);
+      await this.#runJob(
+        rdd,
+        async (taskContext, values) => {
+          const write = rdd._writeCheckpointPartition(directory, taskContext, values);
+          pendingWrites.add(write);
+          try {
+            await write;
+          } finally {
+            pendingWrites.delete(write);
+          }
+        },
+        undefined,
+        { signal },
+        false,
+      );
+      signal.throwIfAborted();
+      await writeFile(join(directory, '_SUCCESS'), '', { flag: 'wx' });
+      signal.throwIfAborted();
+      rdd._markCheckpointed(directory);
+    } catch (error) {
+      await Promise.allSettled(pendingWrites);
+      await rm(directory, { recursive: true, force: true });
+      throw error;
     }
   }
 
@@ -801,9 +959,10 @@ export class SparkContext {
     return buildJobPlan(rdd as RDD<unknown>);
   }
 
-  async stop(): Promise<void> {
-    if (this.#stopped) return;
+  stop(): Promise<void> {
+    if (this.#stopPromise !== undefined) return this.#stopPromise;
     this.#stopped = true;
+    this.#stopPromise = Promise.resolve().then(() => this.#finishStop());
     this.#stopController.abort(
       new SparkError('CONTEXT_STOPPED', 'SparkContext has been stopped'),
     );
@@ -811,6 +970,16 @@ export class SparkContext {
       broadcast._destroyFromContext();
     }
     this.#broadcasts.clear();
+    return this.#stopPromise;
+  }
+
+  async #finishStop(): Promise<void> {
+    await Promise.allSettled([
+      ...this.#activeJobs,
+      ...this.#checkpointing.values(),
+      ...Array.from(this.#activeIterators, (evaluation) => evaluation.cleanup()),
+    ]);
+    this.#activeIterators.clear();
     await Promise.allSettled([...this.#broadcastCleanup]);
     await Promise.allSettled([...this.#broadcastUploads.values()]);
     await Promise.all(this.#executorUrls.map((endpoint) =>
@@ -818,6 +987,8 @@ export class SparkContext {
     ));
     this.#remoteBroadcastValues.clear();
     this.#broadcastUploads.clear();
+    this.#broadcastUses.clear();
+    this.#broadcastDeletes.clear();
     this.#accumulators.clear();
     this.#accumulatorKinds.clear();
   }
@@ -855,46 +1026,112 @@ export class SparkContext {
       const prepared = await evaluation.getOrCreate(preparedKey, async () => {
         const shuffleId = randomUUID();
         const cleanupKey = `remote-shuffle:${this.#remoteContextId}:${shuffleId}`;
-        evaluation.registerCleanup(cleanupKey, () =>
-          Promise.all(this.#executorUrls.map((endpoint) =>
+        evaluation.registerCleanup(cleanupKey, () => {
+          this.#remoteShuffles.delete(shuffleId);
+          return Promise.all(this.#executorUrls.map((endpoint) =>
             this.#deleteRemoteShuffle(endpoint, shuffleId),
-          )).then(() => undefined),
-        );
+          )).then(() => undefined);
+        });
         const stageId = evaluation.stageIdFor(source.id) ??
           TaskContext.getOptional()?.stageId ?? 0;
+        const output = {
+          contextId: this.#remoteContextId,
+          shuffleId,
+          numPartitions,
+          partitionMode,
+          ...(partitioner === undefined ? {} : { partitioner }),
+          ...(mapSideCombine === undefined ? {} : { mapSideCombine }),
+        } satisfies RemoteShuffleOutputDescriptor;
+        const runMap = async (
+          mapPartitionId: number,
+          attemptBase = 0,
+          excludedEndpoint?: string,
+        ): Promise<RemoteShuffleMapOutput> => {
+          const taskContext = TaskContext.get();
+          const plan = await source._remotePlanFor(mapPartitionId, evaluation);
+          if (plan === undefined) {
+            throw new SparkError(
+              'UNSUPPORTED_OPERATION',
+              'Remote shuffle input has no worker plan',
+            );
+          }
+          return this._runRemoteShuffleMap(
+            INTERNAL_FACTORY_TOKEN,
+            plan,
+            {
+              jobId: evaluation.jobId,
+              stageId,
+              partitionId: mapPartitionId,
+              attemptNumber: attemptBase + taskContext.attemptNumber,
+              signal: evaluation.signal,
+            },
+            output,
+            excludedEndpoint,
+          );
+        };
         const mapOutputs = await evaluation.runTasks(
           Array.from({ length: source.numPartitions }, (_, partitionId) => partitionId),
-          async (mapPartitionId) => {
-            const taskContext = TaskContext.get();
-            const plan = await source._remotePlanFor(mapPartitionId, evaluation);
-            if (plan === undefined) {
-              throw new SparkError(
-                'UNSUPPORTED_OPERATION',
-                'Remote shuffle input has no worker plan',
-              );
-            }
-            return this._runRemoteShuffleMap(
-              INTERNAL_FACTORY_TOKEN,
-              plan,
-              {
-                jobId: evaluation.jobId,
-                stageId,
-                partitionId: mapPartitionId,
-                attemptNumber: taskContext.attemptNumber,
-                signal: evaluation.signal,
-              },
-              {
-                contextId: this.#remoteContextId,
-                shuffleId,
-                numPartitions,
-                partitionMode,
-                ...(partitioner === undefined ? {} : { partitioner }),
-                ...(mapSideCombine === undefined ? {} : { mapSideCombine }),
-              },
-            );
-          },
+          (mapPartitionId) => runMap(mapPartitionId),
           stageId,
         );
+        if (partitionMode === 'roundRobin') {
+          // Align each map's stored blocks with the running row position.
+          let nextPartition = 0;
+          for (let index = 0; index < mapOutputs.length; index += 1) {
+            const mapOutput = mapOutputs[index]!;
+            const offset = (mapOutput.mapPartitionId % numPartitions - nextPartition + numPartitions) %
+              numPartitions;
+            mapOutputs[index] = { ...mapOutput, roundRobinOffset: offset };
+            nextPartition = (nextPartition + mapOutput.recordCount! % numPartitions) % numPartitions;
+          }
+        }
+        const repairs = new Map<number, Promise<boolean>>();
+        const repairCounts = new Map<number, number>();
+        const repairErrors = new Map<number, SparkError>();
+        this.#remoteShuffles.set(shuffleId, async (failure) => {
+          if (failure.contextId !== this.#remoteContextId || failure.shuffleId !== shuffleId) {
+            return false;
+          }
+          const id = failure.mapPartitionId;
+          const current = mapOutputs[id];
+          if (current === undefined) return false;
+          if (current.attemptNumber !== failure.attemptNumber || current.endpoint !== failure.endpoint) {
+            return true;
+          }
+          const previousError = repairErrors.get(id);
+          if (previousError !== undefined) throw previousError;
+          const existing = repairs.get(id);
+          if (existing !== undefined) return existing;
+          const count = repairCounts.get(id) ?? 0;
+          if (count >= this.#maxTaskFailures) return false;
+          repairCounts.set(id, count + 1);
+          const pending = evaluation.runTasks(
+            [id],
+            () => runMap(id, current.attemptNumber + 1, current.endpoint),
+            stageId,
+          ).then(([replacement]) => {
+            if (replacement === undefined) return false;
+            if (partitionMode === 'roundRobin' && replacement.recordCount !== current.recordCount) {
+              const error = new SparkError(
+                'TASK_FAILED',
+                `Recomputed shuffle partition ${id} changed its row count`,
+              );
+              repairErrors.set(id, error);
+              throw error;
+            }
+            mapOutputs[id] = {
+              ...replacement,
+              ...(current.roundRobinOffset === undefined
+                ? {}
+                : { roundRobinOffset: current.roundRobinOffset }),
+            };
+            return true;
+          }).finally(() => {
+            if (repairs.get(id) === pending) repairs.delete(id);
+          });
+          repairs.set(id, pending);
+          return pending;
+        });
         return { contextId: this.#remoteContextId, shuffleId, mapOutputs };
       });
       return {
@@ -1020,6 +1257,29 @@ export class SparkContext {
     return accumulator;
   }
 
+  #retainRemoteBroadcasts(endpoint: string, captures: readonly RemoteBroadcastCapture[]): () => void {
+    if (captures.length === 0) return () => undefined;
+    const keys = new Set(captures.map((capture) => `${endpoint}\0${capture.id}`));
+    let finish!: () => void;
+    const use = new Promise<void>((resolve) => { finish = resolve; });
+    for (const key of keys) {
+      let uses = this.#broadcastUses.get(key);
+      if (uses === undefined) {
+        uses = new Set();
+        this.#broadcastUses.set(key, uses);
+      }
+      uses.add(use);
+    }
+    return () => {
+      for (const key of keys) {
+        const uses = this.#broadcastUses.get(key);
+        uses?.delete(use);
+        if (uses?.size === 0) this.#broadcastUses.delete(key);
+      }
+      finish();
+    };
+  }
+
   async #ensureRemoteBroadcast(
     endpoint: string,
     capture: RemoteBroadcastCapture,
@@ -1029,11 +1289,16 @@ export class SparkContext {
       !this.#remoteBroadcastValues.has(capture.id)) {
       throw invalidArgument('Remote task uses a broadcast that is no longer available');
     }
+    signal.throwIfAborted();
     const key = `${endpoint}\0${capture.id}`;
     const existing = this.#broadcastUploads.get(key);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) return waitWithSignal(existing, signal);
 
+    const previousDelete = this.#broadcastDeletes.get(key);
+    const value = this.#remoteBroadcastValues.get(capture.id);
     const upload = (async () => {
+      if (previousDelete !== undefined) await previousDelete;
+      this.#stopController.signal.throwIfAborted();
       const url = new URL('v1/broadcasts', `${endpoint}/`).toString();
       const response = await fetch(url, {
         method: 'PUT',
@@ -1045,9 +1310,9 @@ export class SparkContext {
           __sparkBroadcast: true,
           contextId: capture.contextId,
           id: capture.id,
-          value: this.#remoteBroadcastValues.get(capture.id),
+          value,
         }),
-        signal,
+        signal: this.#stopController.signal,
       });
       if (response.status === 204) return;
       const message = await response.text();
@@ -1059,14 +1324,12 @@ export class SparkContext {
       throw new SparkError('TASK_FAILED', errorMessage);
     })();
     this.#broadcastUploads.set(key, upload);
-    try {
-      await upload;
-    } catch (error) {
+    void upload.catch(() => {
       if (this.#broadcastUploads.get(key) === upload) {
         this.#broadcastUploads.delete(key);
       }
-      throw error;
-    }
+    });
+    await waitWithSignal(upload, signal);
   }
 
   #scheduleRemoteBroadcastDelete(id: number): void {
@@ -1075,12 +1338,21 @@ export class SparkContext {
       const key = `${endpoint}\0${id}`;
       const pendingUpload = this.#broadcastUploads.get(key);
       this.#broadcastUploads.delete(key);
-      const deletion = (async () => {
-        await pendingUpload?.catch(() => undefined);
-        await this.#deleteRemoteBroadcast(endpoint, id);
-      })();
+      const previousDelete = this.#broadcastDeletes.get(key);
+      if (pendingUpload === undefined && previousDelete !== undefined) continue;
+      const uses = [...(this.#broadcastUses.get(key) ?? [])];
+      const deletion = Promise.allSettled([
+        ...(pendingUpload === undefined ? [] : [pendingUpload]),
+        ...uses,
+        ...(previousDelete === undefined ? [] : [previousDelete]),
+      ]).then(() => this.#deleteRemoteBroadcast(endpoint, id));
+      this.#broadcastDeletes.set(key, deletion);
       this.#broadcastCleanup.add(deletion);
-      void deletion.then(() => this.#broadcastCleanup.delete(deletion));
+      const cleanup = (): void => {
+        this.#broadcastCleanup.delete(deletion);
+        if (this.#broadcastDeletes.get(key) === deletion) this.#broadcastDeletes.delete(key);
+      };
+      void deletion.then(cleanup, cleanup);
     }
   }
 
@@ -1093,6 +1365,7 @@ export class SparkContext {
     await fetch(url, {
       method: 'DELETE',
       headers: { authorization: `Bearer ${this.#executorToken}` },
+      signal: AbortSignal.timeout(remoteCleanupTimeoutMs),
     }).catch(() => undefined);
   }
 
@@ -1105,6 +1378,7 @@ export class SparkContext {
     await fetch(url, {
       method: 'DELETE',
       headers: { authorization: `Bearer ${this.#executorToken}` },
+      signal: AbortSignal.timeout(remoteCleanupTimeoutMs),
     }).catch(() => undefined);
   }
 
@@ -1117,12 +1391,53 @@ export class SparkContext {
     await fetch(url, {
       method: 'DELETE',
       headers: { authorization: `Bearer ${this.#executorToken}` },
+      signal: AbortSignal.timeout(remoteCleanupTimeoutMs),
     }).catch(() => undefined);
   }
 
   #assertActive(): void {
     if (this.#stopped) {
       throw new SparkError('CONTEXT_STOPPED', 'SparkContext has been stopped');
+    }
+  }
+}
+
+async function collectUpTo<T>(
+  values: AsyncIterable<T>,
+  limit: number,
+  signal: AbortSignal,
+): Promise<T[]> {
+  const iterator = values[Symbol.asyncIterator]();
+  const rows: T[] = [];
+  let completed = false;
+  let closed = false;
+  const closeOnAbort = (): void => {
+    if (completed || closed) return;
+    closed = true;
+    try {
+      void Promise.resolve(iterator.return?.()).catch(() => undefined);
+    } catch {
+      // Cancellation must not wait for iterator cleanup.
+    }
+  };
+  signal.addEventListener('abort', closeOnAbort, { once: true });
+  try {
+    while (rows.length < limit) {
+      signal.throwIfAborted();
+      const next = await iterator.next();
+      signal.throwIfAborted();
+      if (next.done) {
+        completed = true;
+        break;
+      }
+      rows.push(next.value);
+    }
+    return rows;
+  } finally {
+    signal.removeEventListener('abort', closeOnAbort);
+    if (!completed && !closed) {
+      if (signal.aborted) closeOnAbort();
+      else await iterator.return?.();
     }
   }
 }
