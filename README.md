@@ -5,6 +5,9 @@ Spark. The runtime begins with Spark Core's resilient distributed dataset
 (RDD) model: transformations build lazy lineage, and actions evaluate data by
 partition.
 
+[Quick start](#quickstart) · [Development](#development) · [License](#license)
+
+
 ## Quickstart
 
 Install the package with npm:
@@ -41,7 +44,9 @@ Transformations such as `map`, `filter`, and `reduceByKey` add work to the RDD
 lineage. Actions such as `collect`, `count`, and `reduce` evaluate that work.
 `SparkContext` accepts `local`, `local[n]`, `local[*]`, `local[n,maxFailures]`,
 `local[*,maxFailures]`, and `remote` masters. Task concurrency follows the
-configured local parallelism or the number of remote executors.
+configured local parallelism or the number of remote executors. Actions in the
+same context share those task slots. Nested work yields its slot while it waits
+for child tasks, and `take()` reuses shuffle output across partition probes.
 
 ## Remote workers
 
@@ -88,12 +93,18 @@ task errors to the driver for retry handling. `foreach()` and
 Capture a `Broadcast` to make its read-only value available in a worker
 callback, and capture a long or double accumulator to add updates that the
 driver commits after a successful task attempt. Remote workers cache each
-broadcast once and release it after `destroy()` or when the Spark context stops.
+broadcast once. Call `unpersist()` to release worker copies after active tasks
+finish. Later tasks receive the value again. Call `destroy()` to release the
+broadcast permanently, or stop the Spark context to release its broadcasts.
 
 `RDD.repartition()` and `PairRDD.partitionBy()` redistribute records through
 disk-backed worker shuffle blocks. Map tasks partition records on workers,
 reducer tasks fetch the matching blocks, and action completion releases the
-blocks. Serializable object keys are grouped by their serialized value.
+blocks. When a map output is lost, the driver recomputes it and prefers another
+worker for the replacement. Recovery follows the `spark.task.maxFailures` limit.
+Serializable object keys are grouped by their serialized value.
+`repartition()` assigns rows round-robin in input partition order in both
+execution modes. Recovery checks the row count of each recomputed partition.
 `PairRDD.reduceByKey()`, `groupByKey()`, and `combineByKey()` run map-side
 combining and reduce-side merging on workers when callbacks are task-wrapped.
 `join()`, outer joins, `subtractByKey()`, and `cogroup()` shuffle both inputs
@@ -114,13 +125,20 @@ Remote `count()` and task-wrapped `reduce()`, `fold()`, `aggregate()`,
 `treeReduce()`, and `treeAggregate()` combine values within each partition on
 workers. `take()` stops each worker at its requested quota, and ordered actions
 return only each partition's best candidates for coordinator merging.
+The default ordering places `null`, `undefined`, booleans, numbers, bigints,
+strings, dates, symbols, objects, and functions in that order. Values within each
+type use their natural order or string representation. Supply a comparator to
+choose a different order.
 `takeSample()` counts rows per partition and selects seeded rows on workers, returning
 only the requested sample to the driver.
 `PairRDD.lookup()` filters value-equal keys on workers, and `countByValue()` combines
 value-equal values through a worker shuffle.
 Cached and checkpointed remote partitions can feed later worker stages.
 `sortByKey()` and `sortBy()` sample key ranges, shuffle by range, and sort each
-range on its reducer worker.
+range on its reducer worker. Local sorting also samples ranges and keeps equal
+keys together within a partition. Sampling and shuffling each read the input
+when sorting into multiple partitions. Use `cache()` to reuse an expensive
+input lineage across those passes.
 `PairRDD.repartitionAndSortWithinPartitions()` sorts each reducer's partition
 on its worker. Use `SparkContext.task()` for custom remote partitioners,
 comparators, and combiners, and pass their values through explicit captures.
@@ -176,7 +194,12 @@ try {
 `DataFrame` provides `select`, `filter`, `where`, `groupBy`, `orderBy`,
 `limit`, `distinct`, `collect`, `count`, `schema`, and `show`. Register a
 derived DataFrame with `registerDataFrameAsTable()` to use it in another SQL
-query. Spark-compatible SQL behavior follows the Spark 4.1.3 reference suite
+query. Call `groupBy().agg('COUNT(*) AS total')` for a global aggregate.
+Use `registerTable(name, provider)` to query a `spark-sql` table provider,
+including one created by `icebergSource()`, directly from the session.
+Use `sqlOptions()` on the builder to configure SQL limits for a session,
+such as `{ limits: { maxWorkingMemoryBytes: 1024 ** 3 } }`.
+Spark-compatible SQL behavior follows the Spark 4.1.3 reference suite
 used by [`spark-sql`](https://github.com/Lakehouse-Typescript/spark-sql).
 
 ## Server-backed Spark sessions
@@ -221,6 +244,8 @@ points re-export the clients maintained by `spark-sql`.
 - Read local text and binary files with `textFile()`, `wholeTextFiles()`, and
   `binaryFiles()`, using `defaultMinPartitions` or an explicit partition count;
   write partitioned text output with `saveAsTextFile()`.
+- In remote mode, file paths refer to the driver filesystem. File contents
+  become available to worker transformations through the RDD.
 - Run each partition through an external process with `pipe()`.
 - Connect to Spark clusters through the `connect` and `thrift` entry points.
 - Execute serializable partition callbacks on authenticated worker servers with
@@ -230,6 +255,9 @@ points re-export the clients maintained by `spark-sql`.
 - Build keyed RDDs with `keyBy()` or `mapToPair()`, then aggregate and join with
   the pair RDD operations. Outer joins wrap matched values with `some()` and
   unmatched values with `none` so `undefined` remains a valid matched value.
+- Keyed operations and `countByValue()` group serializable objects by their
+  serialized value. Map-returning actions provide standard JavaScript `Map`
+  instances.
 - Run `collect`, `collectPartitions`, `count`, `countByValue`, `first`, `take`, `takeOrdered`,
   `reduce`, `fold`, `aggregate`, `treeReduce`, `treeAggregate`, `foreach`,
   and `foreachPartition` actions.
@@ -253,6 +281,13 @@ runtime checks:
 ```sh
 npm ci
 npm run check
+```
+
+Run the coverage suite to check the 99% line target and view the branch and
+function results. The summary is written to `coverage/coverage-summary.json`.
+
+```sh
+npm run test:coverage
 ```
 
 ## License

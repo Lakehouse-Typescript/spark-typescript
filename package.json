@@ -49,6 +49,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:api": "npm run build && tsc -p tsconfig.type-tests.json",
     "test": "npm run build && node --test test/*.test.mjs",
+    "test:coverage": "npm run build && c8 --all --src dist --include \"dist/**/*.js\" --reporter=text --reporter=json-summary --check-coverage --lines 99 node --test --test-concurrency=4 test/*.test.mjs",
     "test:package": "npm run build && node scripts/test-package.mjs",
     "check": "npm run typecheck && npm run typecheck:api && npm test && npm run test:package",
     "prepack": "npm run build"
@@ -63,7 +64,8 @@
   },
   "devDependencies": {
     "@types/node": "24.10.1",
-    "spark-sql": "0.2.0",
+    "c8": "12.0.0",
+    "spark-sql": ">=0.2.0",
     "typescript": "5.9.3"
   }
 }
