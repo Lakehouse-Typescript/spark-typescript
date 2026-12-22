@@ -12,7 +12,7 @@ test('nested remote plans select range and materialized partitions', async () =>
   const plan = (kind, left, right, extra = {}) => ({ source: {
     kind, left, right, leftPartitionId: 1, rightPartitionId: 1, outputPartitionId: 0, ...extra,
   }, operations: [] });
-  const run = (source) => executeRemotePlan(source, 0, 0, signal);
+  const run = async (source) => Array.fromAsync(await executeRemotePlan(source, 0, 0, signal));
   assert.deepEqual(await run(plan('cartesian', range, selected)), [[1, 5]]);
   assert.deepEqual(await run(plan('cartesian', selected, range)), [[5, 1]]);
   assert.deepEqual(await run(plan('zip', range, selected)), [[1, 5]]);

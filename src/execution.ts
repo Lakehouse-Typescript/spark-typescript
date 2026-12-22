@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { invalidArgument, SparkError } from './errors.js';
 import { INTERNAL_FACTORY_TOKEN, isInternalFactoryToken } from './internal.js';
 import type { SparkContext } from './context.js';
@@ -6,12 +7,42 @@ import type { RDD } from './rdd.js';
 
 const taskContextStorage = new AsyncLocalStorage<TaskContext>();
 const taskSlotStorage = new AsyncLocalStorage<TaskSlot>();
+const taskAttemptObserverStorage = new AsyncLocalStorage<TaskAttemptObserver>();
+
+/** @internal */
+export interface TaskAttemptObserver {
+  started(taskContext: TaskContext): void;
+  completed(taskContext: TaskContext): void;
+  failed(taskContext: TaskContext, willRetry: boolean): void;
+}
+
+/** @internal */
+export function withTaskAttemptObserver<T>(
+  observer: TaskAttemptObserver,
+  operation: () => T,
+): T {
+  return taskAttemptObserverStorage.run(observer, operation);
+}
 
 export type MaybePromise<T> = T | Promise<T>;
+
+/** @internal */
+export function isPromiseLike<T>(value: MaybePromise<T>): value is Promise<T> {
+  return value !== null && (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as Promise<T>).then === 'function';
+}
 
 export type SyncOrAsyncIterable<T> =
   | Iterable<T>
   | AsyncIterable<T>;
+
+/** Checks cancellation and yields periodically during in-memory processing. */
+export function taskCheckpoint(signal: AbortSignal, row: number): Promise<void> | undefined {
+  if ((row & 4095) !== 0) return undefined;
+  signal.throwIfAborted();
+  if (row === 0) return undefined;
+  return yieldToEventLoop().then(() => signal.throwIfAborted());
+}
 
 interface TaskExecutionOptions<T> {
   readonly jobId: number;
@@ -19,6 +50,7 @@ interface TaskExecutionOptions<T> {
   readonly partitionId: number;
   readonly maxFailures: number;
   readonly signal: AbortSignal;
+  readonly timeoutMs?: number;
   readonly run: (taskContext: TaskContext) => MaybePromise<T>;
 }
 
@@ -31,12 +63,16 @@ interface TaskWaiter {
 /** Shares task slots across jobs and lets nested tasks run without deadlocking. */
 export class TaskScheduler {
   readonly #waiters: TaskWaiter[] = [];
+  readonly #pendingWork = new Set<Promise<unknown>>();
+  readonly #idleWaiters: (() => void)[] = [];
+  readonly #parallelism: number;
   #available: number;
 
   constructor(parallelism: number) {
     if (!Number.isSafeInteger(parallelism) || parallelism < 1) {
       throw invalidArgument('Task parallelism must be a positive safe integer');
     }
+    this.#parallelism = parallelism;
     this.#available = parallelism;
   }
 
@@ -56,7 +92,30 @@ export class TaskScheduler {
   }
 
   currentOwner(): symbol | undefined {
-    return taskSlotStorage.getStore()?.id;
+    const slot = taskSlotStorage.getStore();
+    return slot?.belongsTo(this) ? slot.id : undefined;
+  }
+
+  track(work: Promise<unknown>): void {
+    if (this.#pendingWork.has(work)) return;
+    this.#pendingWork.add(work);
+    const finish = (): void => {
+      this.#pendingWork.delete(work);
+      this.#notifyIdle();
+    };
+    void work.then(finish, finish);
+  }
+
+  whenIdle(): Promise<void> {
+    if (this.#available === this.#parallelism && this.#pendingWork.size === 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => this.#idleWaiters.push(resolve));
+  }
+
+  #notifyIdle(): void {
+    if (this.#available !== this.#parallelism || this.#pendingWork.size !== 0) return;
+    for (const resolve of this.#idleWaiters.splice(0)) resolve();
   }
 
   wait<T>(promise: Promise<T>, owner: symbol | undefined): Promise<T> {
@@ -92,6 +151,7 @@ export class TaskScheduler {
     const waiter = this.#waiters.shift();
     if (waiter === undefined) {
       this.#available += 1;
+      this.#notifyIdle();
       return;
     }
     waiter.signal.removeEventListener('abort', waiter.onAbort);
@@ -113,11 +173,32 @@ class TaskSlot {
   #closed = false;
   #children = 0;
   #resuming = false;
+  #pending = 0;
   #resumption: SlotResumption | undefined;
 
   constructor(scheduler: TaskScheduler, signal: AbortSignal) {
     this.#scheduler = scheduler;
     this.#signal = signal;
+  }
+
+  belongsTo(scheduler: TaskScheduler): boolean {
+    return this.#scheduler === scheduler;
+  }
+
+  track(work: Promise<unknown>): void {
+    this.#pending += 1;
+    this.#scheduler.track(work);
+    const finish = (): void => {
+      this.#pending -= 1;
+      this.#releaseClosedSlot();
+    };
+    void work.then(finish, finish);
+  }
+
+  #releaseClosedSlot(): void {
+    if (!this.#closed || !this.#held || this.#pending !== 0) return;
+    this.#held = false;
+    this.#scheduler.release();
   }
 
   suspend(): (() => Promise<void>) | undefined {
@@ -173,10 +254,7 @@ class TaskSlot {
 
   close(): void {
     this.#closed = true;
-    if (this.#held) {
-      this.#held = false;
-      this.#scheduler.release();
-    }
+    this.#releaseClosedSlot();
     this.#resumption?.resolve();
   }
 }
@@ -194,11 +272,12 @@ export interface RemoteAccumulatorUpdate {
   readonly id: number;
   readonly kind: 'long' | 'double';
   readonly value: bigint | number;
+  readonly count?: bigint;
 }
 
 /** @internal */
 export interface TaskAccumulator {
-  _combineTaskUpdate(existing: unknown, value: unknown): unknown;
+  _combineTaskUpdate(existing: unknown, value: unknown, count: bigint): unknown;
   _commitTaskUpdate(update: unknown): void;
 }
 
@@ -210,7 +289,7 @@ export class TaskContext {
   readonly attemptNumber: number;
   readonly signal: AbortSignal;
   readonly #accumulatorUpdates = new Map<TaskAccumulator, unknown>();
-  readonly #remoteAccumulatorUpdates: RemoteAccumulatorUpdate[] = [];
+  readonly #remoteAccumulatorUpdates = new Map<number, RemoteAccumulatorUpdate>();
 
   /** @internal */
   static _create(token: symbol, options: TaskContextOptions): TaskContext {
@@ -259,11 +338,11 @@ export class TaskContext {
   }
 
   /** @internal */
-  _recordAccumulatorUpdate(accumulator: TaskAccumulator, value: unknown): void {
+  _recordAccumulatorUpdate(accumulator: TaskAccumulator, value: unknown, count = 1n): void {
     const existing = this.#accumulatorUpdates.get(accumulator);
     this.#accumulatorUpdates.set(
       accumulator,
-      accumulator._combineTaskUpdate(existing, value),
+      accumulator._combineTaskUpdate(existing, value, count),
     );
   }
 
@@ -278,12 +357,19 @@ export class TaskContext {
     kind: RemoteAccumulatorUpdate['kind'],
     value: bigint | number,
   ): void {
-    this.#remoteAccumulatorUpdates.push({ id, kind, value });
+    const previous = this.#remoteAccumulatorUpdates.get(id);
+    const sum = kind === 'long'
+      ? BigInt.asIntN(64, (previous?.value as bigint | undefined ?? 0n) + (value as bigint))
+      : (previous?.value as number | undefined ?? 0) + (value as number);
+    const count = BigInt.asIntN(64, previous === undefined ? 1n : (previous.count ?? 1n) + 1n);
+    this.#remoteAccumulatorUpdates.set(id, {
+      id, kind, value: sum, ...(count === 1n ? {} : { count }),
+    });
   }
 
   /** @internal */
   _getRemoteAccumulatorUpdates(): readonly RemoteAccumulatorUpdate[] {
-    return this.#remoteAccumulatorUpdates;
+    return [...this.#remoteAccumulatorUpdates.values()];
   }
 
   /** @internal */
@@ -302,6 +388,7 @@ export class EvaluationContext {
   readonly jobId: number;
   readonly #parallelism: number;
   readonly #maxFailures: number;
+  readonly #taskTimeoutMs: number;
   readonly #stageForRDD: (rddId: number) => number | undefined;
   readonly #onTaskFailure: (error: unknown) => void;
   readonly #scheduler: TaskScheduler;
@@ -322,6 +409,7 @@ export class EvaluationContext {
       readonly stageForRDD?: (rddId: number) => number | undefined;
       readonly onTaskFailure: (error: unknown) => void;
       readonly scheduler?: TaskScheduler;
+      readonly taskTimeoutMs?: number;
     },
   ) {
     this.sparkContext = sparkContext;
@@ -329,13 +417,16 @@ export class EvaluationContext {
     this.signal = signal;
     this.#parallelism = options.parallelism;
     this.#maxFailures = options.maxFailures;
+    this.#taskTimeoutMs = options.taskTimeoutMs ?? 0;
     this.#stageForRDD = options.stageForRDD ?? (() => undefined);
     this.#onTaskFailure = options.onTaskFailure;
     this.#scheduler = options.scheduler ?? new TaskScheduler(options.parallelism);
   }
 
   runTask<T>(options: TaskExecutionOptions<T>): Promise<T> {
-    return this.#scheduler.run(options.signal, () => executeTaskWithRetries(options));
+    return this.#scheduler.run(options.signal, () => executeTaskWithRetries({
+      ...options, timeoutMs: this.#taskTimeoutMs,
+    }));
   }
 
   currentTaskOwner(): symbol | undefined {
@@ -480,15 +571,20 @@ export async function collectAsync<T>(
   const result: T[] = [];
   const iterator = values[Symbol.asyncIterator]();
   let completed = false;
+  let rows = 0;
   try {
     for (;;) {
-      signal?.throwIfAborted();
-      const next = await nextWithSignal(iterator, signal);
+      const inTask = taskContextStorage.getStore() !== undefined;
+      if (signal !== undefined) {
+        const checkpoint = taskCheckpoint(signal, rows++);
+        if (checkpoint !== undefined) await checkpoint;
+      }
+      const next = inTask ? await iterator.next() : await nextWithSignal(iterator, signal);
       if (next.done) {
+        signal?.throwIfAborted();
         completed = true;
         return result;
       }
-      signal?.throwIfAborted();
       result.push(next.value);
     }
   } finally {
@@ -509,14 +605,17 @@ export function nextWithSignal<T>(
   if (signal === undefined) return Promise.resolve().then(() => iterator.next());
   signal.throwIfAborted();
 
+  const slot = taskSlotStorage.getStore();
+  const pending = Promise.resolve().then(() => iterator.next());
   return new Promise<IteratorResult<T>>((resolve, reject) => {
     const cleanup = (): void => signal.removeEventListener('abort', onAbort);
     const onAbort = (): void => {
       cleanup();
+      slot?.track(pending);
       reject(signal.reason);
     };
     signal.addEventListener('abort', onAbort, { once: true });
-    Promise.resolve().then(() => iterator.next()).then(
+    pending.then(
       (result) => {
         cleanup();
         resolve(result);
@@ -531,32 +630,51 @@ export function nextWithSignal<T>(
 }
 
 export async function executeTaskWithRetries<T>(options: TaskExecutionOptions<T>): Promise<T> {
+  const observer = taskAttemptObserverStorage.getStore();
   for (let attemptNumber = 0;
     attemptNumber < options.maxFailures;
     attemptNumber += 1) {
     options.signal.throwIfAborted();
+    const deadline = options.timeoutMs ? new AbortController() : undefined;
+    const timer = deadline === undefined ? undefined : setTimeout(() => {
+      deadline.abort(new SparkError(
+        'TASK_FAILED', `Task ${options.partitionId} exceeded the ${options.timeoutMs}ms deadline`,
+      ));
+    }, options.timeoutMs);
+    const signal = deadline === undefined
+      ? options.signal : AbortSignal.any([options.signal, deadline.signal]);
     const taskContext = TaskContext._create(INTERNAL_FACTORY_TOKEN, {
       jobId: options.jobId,
       stageId: options.stageId,
       partitionId: options.partitionId,
       attemptNumber,
-      signal: options.signal,
+      signal,
     });
+    observer?.started(taskContext);
     try {
       const result = await waitWithSignal(
         TaskContext.run(taskContext, () => options.run(taskContext)),
-        options.signal,
+        signal,
       );
-      options.signal.throwIfAborted();
+      signal.throwIfAborted();
       taskContext._commitAccumulatorUpdates();
+      observer?.completed(taskContext);
       return result;
     } catch (error) {
+      const timedOut = deadline?.signal.aborted && !options.signal.aborted;
+      const willRetry = !timedOut &&
+        !(error instanceof SparkError && error.code === 'INVALID_ARGUMENT') &&
+        !options.signal.aborted && attemptNumber + 1 < options.maxFailures;
+      observer?.failed(taskContext, willRetry);
+      if (timedOut) throw deadline.signal.reason;
       if (error instanceof SparkError && error.code === 'INVALID_ARGUMENT') {
         throw error;
       }
-      if (options.signal.aborted || attemptNumber + 1 >= options.maxFailures) {
+      if (!willRetry) {
         throw error;
       }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
   throw new Error('Task retry loop ended without a result');
@@ -568,10 +686,12 @@ export function waitWithSignal<T>(
   signal: AbortSignal,
 ): Promise<T> {
   const pending = Promise.resolve(value);
+  const slot = taskSlotStorage.getStore();
   return new Promise<T>((resolve, reject) => {
     const cleanup = (): void => signal.removeEventListener('abort', onAbort);
     const onAbort = (): void => {
       cleanup();
+      slot?.track(pending);
       reject(signal.reason);
     };
     signal.addEventListener('abort', onAbort, { once: true });
@@ -594,5 +714,70 @@ function closeIteratorWithoutWaiting<T>(iterator: AsyncIterator<T>): void {
     void Promise.resolve(iterator.return?.()).catch(() => undefined);
   } catch {
     // An aborted task must not wait for asynchronous iterator cleanup.
+  }
+}
+
+export async function collectUpTo<T>(
+  values: AsyncIterable<T>,
+  limit: number,
+  signal: AbortSignal,
+): Promise<T[]> {
+  const iterator = values[Symbol.asyncIterator]();
+  const rows: T[] = [];
+  let completed = false;
+  let closed = false;
+  const closeOnAbort = (): void => {
+    if (completed || closed) return;
+    closed = true;
+    closeIteratorWithoutWaiting(iterator);
+  };
+  signal.addEventListener('abort', closeOnAbort, { once: true });
+  try {
+    while (rows.length < limit) {
+      const checkpoint = taskCheckpoint(signal, rows.length);
+      if (checkpoint !== undefined) await checkpoint;
+      const next = await iterator.next();
+      if (next.done) {
+        completed = true;
+        break;
+      }
+      rows.push(next.value);
+    }
+    return rows;
+  } finally {
+    signal.removeEventListener('abort', closeOnAbort);
+    if (!completed && !closed) {
+      if (signal.aborted) closeOnAbort();
+      else await iterator.return?.();
+    }
+  }
+}
+
+export async function* throwOnAbort<T>(
+  values: AsyncIterable<T>,
+  signal: AbortSignal,
+): AsyncGenerator<T, void, unknown> {
+  const iterator = values[Symbol.asyncIterator]();
+  let completed = false;
+  let rows = 0;
+  try {
+    for (;;) {
+      const checkpoint = taskCheckpoint(signal, rows++);
+      if (checkpoint !== undefined) await checkpoint;
+      const result = await iterator.next();
+      if (result.done) {
+        completed = true;
+        return;
+      }
+      yield result.value;
+    }
+  } finally {
+    if (!completed) {
+      if (signal.aborted) {
+        closeIteratorWithoutWaiting(iterator);
+      } else {
+        await iterator.return?.();
+      }
+    }
   }
 }

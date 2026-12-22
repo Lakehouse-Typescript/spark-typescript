@@ -60,6 +60,10 @@ assert.deepEqual(
   }).collect(),
   [2, 4, 6],
 );
+assert.deepEqual(
+  await context.parallelize([1, 2, 3], 2).mapInWorkers((value) => value * 2).collect(),
+  [2, 4, 6],
+);
 assert.equal(accumulator.value(), 3n);
 await context.stop();
 assert.equal(lookup.isDestroyed, true);

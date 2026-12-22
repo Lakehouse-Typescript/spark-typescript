@@ -1,0 +1,246 @@
+{
+  "engine": "spark",
+  "version": "4.1.3",
+  "settings": {
+    "master": "local[8]",
+    "shufflePartitions": "16",
+    "adaptiveExecution": "true",
+    "collector": "jvm"
+  },
+  "scale": 1,
+  "warmup": 1,
+  "repeat": 3,
+  "snapshots": {
+    "region": "4196826b74534c07fcc5abedb1538f662de28e79d238595a0e57ded89f67d95b",
+    "nation": "e6ee0da4fee3707584e17e6518ca4962d7a4c380b0ebac5d6b878d4d81ea2a99",
+    "supplier": "a0756fa636d5dad3a13a93b86a879427ba7d363103eb8ceb9459a8bb74febfa5",
+    "part": "d49cc0721fa55be2f871c79e3e4fc20a762bfe2051971169ce02b6ea0483f00f",
+    "partsupp": "c60a5e9d0d84a5d6a9331cf857efb2d0958daf9c7874278f4c17b90fd14acb20",
+    "customer": "e16ece2c290ff1701fa0ca238feccae329d8fa2a04a71d93a68011c87390f6b2",
+    "orders": "919951abb6427d32ad6883335503ab5f013fb2329810dd76dce84378a15cdc10",
+    "lineitem": "203ed6fca7ddc984a99d3de3d7161bd1e2374ff5898666f9646e9b727f1de02d"
+  },
+  "suiteMedianMs": 68090.74987,
+  "queries": [
+    {
+      "name": "q01",
+      "inputHash": "bfda6c0b07406887c01636a8f4f48be4d6fba8d8bbabae0a4de0b9313b627669",
+      "samplesMs": [
+        2961.613381,
+        4050.762283,
+        4399.391991
+      ],
+      "medianMs": 4050.762283
+    },
+    {
+      "name": "q02",
+      "inputHash": "3f18462d1e815e787b51031977193cac391889e0a82c1bfa4f312c2c463db841",
+      "samplesMs": [
+        819.429562,
+        668.716558,
+        927.997427
+      ],
+      "medianMs": 819.429562
+    },
+    {
+      "name": "q03",
+      "inputHash": "f306ccb78c4331284b44aeb08056973a3d44e3bb5fd1f206ba3e2e1ac9eb090d",
+      "samplesMs": [
+        1244.143186,
+        1272.52702,
+        1823.762715
+      ],
+      "medianMs": 1272.52702
+    },
+    {
+      "name": "q04",
+      "inputHash": "7c00d55eff612669cc799ca0e9ea3aa230c14d08afc369556c6930841262dc18",
+      "samplesMs": [
+        1529.509194,
+        972.358847,
+        2249.056608
+      ],
+      "medianMs": 1529.509194
+    },
+    {
+      "name": "q05",
+      "inputHash": "06aed08e5fb33845dfd032351855780f110f98c69c0a7390953f7c4592286942",
+      "samplesMs": [
+        1801.322736,
+        2297.051857,
+        6572.519868
+      ],
+      "medianMs": 2297.051857
+    },
+    {
+      "name": "q06",
+      "inputHash": "6c73aed3542fb58df4afa5dc8fb73fb7c3050f8d33e1a029c7cf346c1ac55a08",
+      "samplesMs": [
+        434.871905,
+        431.096574,
+        1972.323402
+      ],
+      "medianMs": 434.871905
+    },
+    {
+      "name": "q07",
+      "inputHash": "f6479f7884c84c359bd4ceb888d5d3a5036321e7c1eb26eefbda38149ee26c74",
+      "samplesMs": [
+        1657.307359,
+        1639.368181,
+        3108.505572
+      ],
+      "medianMs": 1657.307359
+    },
+    {
+      "name": "q08",
+      "inputHash": "3ea0bfa6aebccd6b942a957a9e98fa2453d3e59642bd6fcf7a0f55227f9e5f59",
+      "samplesMs": [
+        1058.864784,
+        926.661284,
+        1547.910443
+      ],
+      "medianMs": 1058.864784
+    },
+    {
+      "name": "q09",
+      "inputHash": "de3ba482e4bc7732bbe1c5e0631e042fef8336b86dc5d283a3336b7e9c70cf65",
+      "samplesMs": [
+        7559.694338,
+        2129.729584,
+        3011.960491
+      ],
+      "medianMs": 3011.960491
+    },
+    {
+      "name": "q10",
+      "inputHash": "60784f36ee407778ae31315d0c998b7e08c28725cacac7ead9514f17198810e0",
+      "samplesMs": [
+        6755.512393,
+        1145.242477,
+        3582.28554
+      ],
+      "medianMs": 3582.28554
+    },
+    {
+      "name": "q11",
+      "inputHash": "bae6b09acff61fb61dcc8c8275f9f69265ed61b6b28c08411dda2ed811f09c7b",
+      "samplesMs": [
+        3743.767155,
+        575.913007,
+        1453.71181
+      ],
+      "medianMs": 1453.71181
+    },
+    {
+      "name": "q12",
+      "inputHash": "9187cc113ab6b28eda04d298de45c7108983a3f9aa25ad3e1f907598b30a991f",
+      "samplesMs": [
+        6591.479272,
+        940.805307,
+        2048.660123
+      ],
+      "medianMs": 2048.660123
+    },
+    {
+      "name": "q13",
+      "inputHash": "5ea80eeec403735a4b1991371023719470b126b2c8ae0e5fab4a8c907427fa4e",
+      "samplesMs": [
+        8012.070479,
+        992.637775,
+        2871.915598
+      ],
+      "medianMs": 2871.915598
+    },
+    {
+      "name": "q14",
+      "inputHash": "769e93633ebde3938dbeb49b819f4a8b51fd8d0210ebdd8e1277d34729ca67f8",
+      "samplesMs": [
+        4099.802474,
+        516.415241,
+        2480.125323
+      ],
+      "medianMs": 2480.125323
+    },
+    {
+      "name": "q15",
+      "inputHash": "040003e1c2fdc923add4adda866c63c2fd5fffe20b4ec727c9644372bab8b932",
+      "samplesMs": [
+        6455.240951,
+        762.954354,
+        2900.581836
+      ],
+      "medianMs": 2900.581836
+    },
+    {
+      "name": "q16",
+      "inputHash": "63ccde0693cf1aecf6bc387ca2e487ceabb40ab439aeacf9441d986256d5af12",
+      "samplesMs": [
+        5483.62048,
+        712.212994,
+        2919.580151
+      ],
+      "medianMs": 2919.580151
+    },
+    {
+      "name": "q17",
+      "inputHash": "e6603ffd36c2f36c010543d06aa532c655e9d0046aca82d801a1542509b5b4b9",
+      "samplesMs": [
+        15716.140359,
+        2807.883947,
+        8623.960388
+      ],
+      "medianMs": 8623.960388
+    },
+    {
+      "name": "q18",
+      "inputHash": "e172b558edb7d06a462f4a2a35cda09a26e1d9298d720fc18c678fee4aa92864",
+      "samplesMs": [
+        25342.970165,
+        2237.197302,
+        15011.407514
+      ],
+      "medianMs": 15011.407514
+    },
+    {
+      "name": "q19",
+      "inputHash": "3ec3d74ffbac70652fda07435acbb0a01f372e580fa535b497a858757bde2247",
+      "samplesMs": [
+        9241.839751,
+        579.125093,
+        4438.088982
+      ],
+      "medianMs": 4438.088982
+    },
+    {
+      "name": "q20",
+      "inputHash": "3f1e84df7b42569435aac9421f4efa4bc0679b92dfe82a552a007facbb4c11c5",
+      "samplesMs": [
+        1832.033894,
+        615.263821,
+        4479.436871
+      ],
+      "medianMs": 1832.033894
+    },
+    {
+      "name": "q21",
+      "inputHash": "82ebf2d0d7bb683bcb4bf6562ec94c124f283fc6a1e9647536fae66805522e33",
+      "samplesMs": [
+        3139.259757,
+        2101.241252,
+        3350.417751
+      ],
+      "medianMs": 3139.259757
+    },
+    {
+      "name": "q22",
+      "inputHash": "d98ddd8c2c021c4e59ae6deafecf09280e69b383ecd76300f768548abd883825",
+      "samplesMs": [
+        1627.255765,
+        438.638547,
+        656.854499
+      ],
+      "medianMs": 656.854499
+    }
+  ]
+}

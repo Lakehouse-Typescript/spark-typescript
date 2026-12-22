@@ -801,7 +801,7 @@ test('countByValue merges partition counts and retries failed partitions', async
     assert.deepEqual(await values.countByValue(), new Map([
       ['a', 2n], ['b', 1n], ['c', 1n],
     ]));
-  });
+  }, 'local[2, 4]');
 });
 
 test('countByValue groups serializable values across partitions', async () => {
@@ -925,7 +925,7 @@ test('toLocalIterator retries a failed partition before yielding it', async () =
 
     assert.deepEqual(await Array.fromAsync(values.toLocalIterator()), [0, 1, 2]);
     assert.equal(attempts, 2);
-  });
+  }, 'local[2, 4]');
 });
 
 test('coalesce, repartition, and sortBy preserve partition semantics', async () => {
@@ -1182,7 +1182,7 @@ test('shuffle inputs keep source partition context and retry accounting', async 
       { partitionId: 1, stageId: 0, attempt: 1 },
     ]);
     assert.equal(accumulator.value(), 4n);
-  });
+  }, 'local[2, 4]');
 });
 
 test('TaskContext remains available through async callbacks', async () => {
@@ -1213,7 +1213,7 @@ test('failed tasks retry with increasing attempt numbers', async () => {
 
     assert.deepEqual(result, [7]);
     assert.deepEqual(seenAttempts, [0, 1, 2]);
-  });
+  }, 'local[2, 4]');
 });
 
 test('LongAccumulator commits successful task attempts only', async () => {
@@ -1268,7 +1268,7 @@ test('LongAccumulator commits successful task attempts only', async () => {
       // Consume each completed partition.
     }
     assert.equal(iteratorAccumulator.value(), 3n);
-  });
+  }, 'local[2, 4]');
 });
 
 test('DoubleAccumulator collects task values and computes average', async () => {
@@ -1336,44 +1336,56 @@ test('context validates masters, rejects stopped actions, and cancels active job
       return value;
     })
     .collect();
+  const rejected = assert.rejects(pending, (error) => error instanceof Error);
   await new Promise((resolve) => setTimeout(resolve, 1));
   await active.stop();
-  await assert.rejects(pending, (error) => error instanceof Error);
+  await rejected;
 });
 
-test('context stop releases tasks blocked in asynchronous callbacks', async () => {
+test('context stop waits for blocked asynchronous callbacks', async () => {
   const context = new SparkContext(new SparkConf().setMaster('local[1]'));
   let markStarted;
   const started = new Promise((resolve) => {
     markStarted = resolve;
   });
+  const release = Promise.withResolvers();
   const pending = context.parallelize([1], 1)
     .map(async (value) => {
       markStarted();
-      await new Promise(() => undefined);
+      await release.promise;
       return value;
     })
     .collect();
 
   await started;
-  await context.stop();
-  await assert.rejects(pending, (error) => error.code === 'CONTEXT_STOPPED');
+  const rejected = assert.rejects(pending, (error) => error.code === 'CONTEXT_STOPPED');
+  let stopped = false;
+  const stopping = context.stop().then(() => { stopped = true; });
+  await rejected;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stopped, false);
+  release.resolve();
+  await stopping;
 
   const actionContext = new SparkContext(new SparkConf().setMaster('local[1]'));
   let markActionStarted;
   const actionStarted = new Promise((resolve) => {
     markActionStarted = resolve;
   });
+  const actionRelease = Promise.withResolvers();
   const pendingAction = actionContext.parallelize([1], 1).foreach(async () => {
     markActionStarted();
-    await new Promise(() => undefined);
+    await actionRelease.promise;
   });
   await actionStarted;
-  await actionContext.stop();
-  await assert.rejects(
+  const actionRejected = assert.rejects(
     pendingAction,
     (error) => error.code === 'CONTEXT_STOPPED',
   );
+  const actionStopping = actionContext.stop();
+  await actionRejected;
+  actionRelease.resolve();
+  await actionStopping;
 });
 
 test('a task can await context shutdown', async () => {
@@ -1412,7 +1424,7 @@ test('textFile, wholeTextFiles, binaryFiles, and saveAsTextFile use local files'
   const input = join(directory, 'input');
   const nested = join(input, 'nested');
   const output = join(directory, 'output');
-  const spark = new SparkContext(new SparkConf().setMaster('local[4]'));
+  const spark = new SparkContext(new SparkConf().setMaster('local[4, 4]'));
   try {
     await mkdir(nested, { recursive: true });
     await writeFile(join(input, 'a.txt'), 'one\ntwo\n', 'utf8');
@@ -1423,7 +1435,7 @@ test('textFile, wholeTextFiles, binaryFiles, and saveAsTextFile use local files'
 
     assert.equal(spark.defaultParallelism, 4);
     assert.equal(spark.defaultMinPartitions, 2);
-    assert.equal(spark.textFile(input).numPartitions, 2);
+    assert.equal(spark.textFile(input).numPartitions, 4);
     assert.equal(spark.wholeTextFiles(input).numPartitions, 2);
     assert.equal(spark.binaryFiles(join(input, 'a.txt')).numPartitions, 2);
     assert.deepEqual(

@@ -1,0 +1,90 @@
+/**
+ * Encodes supported keys by value. Strings and numbers use their values so
+ * their representation is independent of the JavaScript engine's storage.
+ */
+export function structuralKey(value: unknown): string | undefined {
+  const ancestors = new Map<object, number>();
+  const encode = (item: unknown): string => {
+    if (item === null) return 'null;';
+    switch (typeof item) {
+      case 'undefined': return 'undefined;';
+      case 'boolean': return item ? 'true;' : 'false;';
+      case 'number': return `n${Object.is(item, -0) ? '-0' : String(item)};`;
+      case 'bigint': return `i${item};`;
+      case 'string': return `s${item.length}:${item}`;
+      case 'symbol':
+      case 'function': throw new TypeError('Unsupported key');
+    }
+    const ancestor = ancestors.get(item);
+    if (ancestor !== undefined) return `r${ancestor};`;
+    ancestors.set(item, ancestors.size);
+    try {
+      if (Array.isArray(item)) {
+        const elements = Array.from({ length: item.length }, (_, index) => {
+          const descriptor = Object.getOwnPropertyDescriptor(item, index);
+          if (descriptor === undefined) return 'hole;';
+          if (!('value' in descriptor)) throw new TypeError('Unsupported key');
+          return encode(descriptor.value);
+        });
+        const extra = Object.keys(item).filter((key) =>
+          !/^(0|[1-9]\d*)$/u.test(key) || Number(key) >= item.length).sort();
+        return `a${item.length}:[${elements.join('')}]${encodeProperties(item, extra)}`;
+      }
+      const tag = Object.prototype.toString.call(item);
+      switch (tag) {
+        case '[object Date]': return `d${encode((item as Date).getTime())}`;
+        case '[object RegExp]': {
+          const expression = item as RegExp;
+          return `e${encode(expression.source)}${encode(expression.flags)}`;
+        }
+        case '[object Map]': {
+          const entries = Array.from(item as Map<unknown, unknown>,
+            ([key, entry]) => `${encode(key)}${encode(entry)}`);
+          return `m${entries.length}:[${entries.join('')}]`;
+        }
+        case '[object Set]': {
+          const entries = Array.from(item as Set<unknown>, encode);
+          return `t${entries.length}:[${entries.join('')}]`;
+        }
+        case '[object ArrayBuffer]':
+          return `b${Buffer.from(item as ArrayBuffer).toString('hex')};`;
+        case '[object Object]': {
+          const prototype = Object.getPrototypeOf(item) as object | null;
+          if (prototype !== null && Object.getPrototypeOf(prototype) !== null) {
+            throw new TypeError('Unsupported key');
+          }
+          return `o${encodeProperties(item, Object.keys(item).sort())}`;
+        }
+        default:
+          if (ArrayBuffer.isView(item)) {
+            const bytes = Buffer.from(item.buffer, item.byteOffset, item.byteLength);
+            const kind = Buffer.isBuffer(item) ? 'Buffer' : tag;
+            return `v${encode(kind)}${bytes.toString('hex')};`;
+          }
+          throw new TypeError('Unsupported key');
+      }
+    } finally {
+      ancestors.delete(item);
+    }
+  };
+  const encodeProperties = (item: object, keys: readonly string[]): string =>
+    `{${keys.map((key) => {
+      const descriptor = Object.getOwnPropertyDescriptor(item, key);
+      if (descriptor === undefined || !('value' in descriptor)) throw new TypeError('Unsupported key');
+      return `${encode(key)}${encode(descriptor.value)}`;
+    }).join('')}}`;
+  try {
+    return encode(value);
+  } catch {
+    // Opaque values retain identity semantics in local keyed operations.
+    return undefined;
+  }
+}
+
+export function hashStructuralKey(key: string): number {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < key.length; index += 1) {
+    hash = Math.imul(hash ^ key.charCodeAt(index), 0x01000193);
+  }
+  return hash | 0;
+}

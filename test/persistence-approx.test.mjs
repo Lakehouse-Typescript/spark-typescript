@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import {
+  PartialResult, SparkConf, SparkContext, SparkWorkerServer, StorageLevel,
+} from '../dist/index.js';
+import { boundedCount, partialResult } from '../dist/partial-result.js';
+
+for (const remote of [false, true]) {
+  test(`disk and mixed persistence in ${remote ? 'remote' : 'local'} execution`, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'spark-persist-'));
+    const token = 'persistence-test-token-0123456789';
+    const worker = remote ? await SparkWorkerServer.start({ authToken: token }) : undefined;
+    const conf = new SparkConf({ master: remote ? 'remote' : 'local[2]' })
+      .set('spark.local.dir', directory).set('spark.storage.memoryLimit', '1KiB');
+    if (worker) conf.setExecutors([worker.url], token);
+    const context = new SparkContext(conf);
+    t.after(async () => {
+      await context.stop();
+      await worker?.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+    for (const level of [StorageLevel.DISK_ONLY, StorageLevel.MEMORY_AND_DISK]) {
+      const visits = context.longAccumulator();
+      const track = context.task((value) => { visits.add(1n); return value; }, { visits });
+      const data = ['small', 'x'.repeat(4096)];
+      const rdd = context.parallelize(data, 2).map(track);
+      assert.equal(rdd.getStorageLevel(), StorageLevel.NONE);
+      assert.equal(rdd.persist(level).getStorageLevel(), level);
+      assert.equal(rdd.persist(level), rdd);
+      assert.throws(() => rdd.persist(StorageLevel.MEMORY_ONLY), /unpersist/);
+      assert.deepEqual(await rdd.collect(), data);
+      assert.deepEqual(await rdd.collect(), data);
+      assert.equal(visits.value(), 2n);
+      const [cacheDirectory] = await readdir(directory);
+      assert.match(cacheDirectory, /^spark-typescript-cache-/);
+      const blocks = (await readdir(join(directory, cacheDirectory))).filter((name) => name.endsWith('.block'));
+      assert.equal(blocks.length, level === StorageLevel.DISK_ONLY ? 2 : 1);
+      rdd.unpersist();
+      assert.equal(rdd.getStorageLevel(), StorageLevel.NONE);
+      assert.deepEqual(await rdd.collect(), data);
+      assert.equal(visits.value(), 4n);
+      for (let attempt = 0; attempt < 200 && (await readdir(directory)).length > 0; attempt += 1) {
+        await delay(5);
+      }
+      assert.deepEqual(await readdir(directory), []);
+    }
+    await context.stop();
+    assert.deepEqual(await readdir(directory), []);
+  });
+
+  test(`approximate counts finish exactly in ${remote ? 'remote' : 'local'} execution`, async (t) => {
+    const token = 'approximate-test-token-0123456789';
+    const worker = remote ? await SparkWorkerServer.start({ authToken: token }) : undefined;
+    const conf = new SparkConf({ master: remote ? 'remote' : 'local[3]' });
+    if (worker) conf.setExecutors([worker.url], token);
+    const context = new SparkContext(conf);
+    t.after(async () => { await context.stop(); await worker?.close(); });
+    const values = context.parallelize([{ a: 1, b: 2 }, { b: 2, a: 1 }, { a: 3 }], 3);
+    const count = await values.countApprox(10_000);
+    assert(count instanceof PartialResult);
+    assert.equal(count.isInitialValueFinal, true);
+    assert.deepEqual(count.initialValue, { mean: 3, confidence: 1, low: 3, high: 3 });
+    assert.deepEqual(await count.getFinalValue(), count.initialValue);
+    const grouped = await values.countByValueApprox(10_000);
+    assert.equal(grouped.isInitialValueFinal, true);
+    const entries = [...await grouped.getFinalValue()];
+    assert.deepEqual(entries.map(([, bound]) => bound.mean).toSorted(), [1, 2]);
+    assert(entries.every(([, bound]) => bound.confidence === 1 && bound.low === bound.high));
+    const byKey = await context.parallelizePairs([['a', 1], ['a', 2], ['b', 3]], 2)
+      .countByKeyApprox(10_000);
+    assert.deepEqual([...await byKey.getFinalValue()].map(([key, bound]) => [key, bound.mean]).toSorted(),
+      [['a', 2], ['b', 1]]);
+    assert.deepEqual((await context.emptyRDD().countApprox(1000)).initialValue,
+      { mean: 0, confidence: 1, low: 0, high: 0 });
+    await assert.rejects(values.countApprox(-1), /timeout/);
+    await assert.rejects(values.countByValueApprox(10, NaN), /confidence/);
+  });
+}
+
+test('approximate results return before a slow partition and finish after it', async (t) => {
+  const context = new SparkContext(new SparkConf({ master: 'local[2]' }));
+  const release = Promise.withResolvers();
+  t.after(async () => { release.resolve(); await context.stop(); });
+  const values = context.parallelize(['a', 'b'], 2).mapPartitionsWithIndex(async function* (index, rows) {
+    if (index === 1) await release.promise;
+    yield* rows;
+  });
+  const partial = await values.countApprox(50);
+  assert.equal(partial.isInitialValueFinal, false);
+  assert.equal(partial.initialValue.mean, 2);
+  assert(partial.initialValue.low <= 2 && partial.initialValue.high >= 2);
+  const grouped = await values.countByValueApprox(50);
+  assert.equal(grouped.isInitialValueFinal, false);
+  assert.deepEqual([...grouped.initialValue.keys()], ['a']);
+  release.resolve();
+  assert.deepEqual(await partial.getFinalValue(), { mean: 2, confidence: 1, low: 2, high: 2 });
+  assert.deepEqual([...await grouped.getFinalValue()].map(([key, bound]) => [key, bound.mean]).toSorted(),
+    [['a', 1], ['b', 1]]);
+});
+
+test('approximate actions propagate cancellation after the initial result', async (t) => {
+  const context = new SparkContext(new SparkConf({ master: 'local[1]' }));
+  const release = Promise.withResolvers();
+  const controller = new AbortController();
+  t.after(async () => { release.resolve(); await context.stop(); });
+  const values = context.parallelize([1], 1).map(async (value) => { await release.promise; return value; });
+  const result = await values.countApprox(0, 0.95, { signal: controller.signal });
+  assert.equal(result.isInitialValueFinal, false);
+  assert.equal(result.initialValue.high, Infinity);
+  controller.abort(new Error('cancelled'));
+  await assert.rejects(result.getFinalValue(), /cancelled/);
+  release.resolve();
+});
+
+test('bounded counts handle confidence edges and large means', async () => {
+  assert.deepEqual(boundedCount(0n, 0, 2, 0.95), { mean: 0, confidence: 0, low: 0, high: Infinity });
+  assert.deepEqual(boundedCount(0n, 1, 2, 0.95), { mean: 0, confidence: 0, low: 0, high: Infinity });
+  assert.deepEqual(boundedCount(2n, 1, 2, 1), { mean: 4, confidence: 1, low: 2, high: Infinity });
+  assert.deepEqual(boundedCount(1n, 1, 2, 0.95), { mean: 2, confidence: 0.95, low: 1, high: 4 });
+  const large = boundedCount(2_000_000n, 1, 2, 0.95);
+  assert(large.low < large.mean && large.high > large.mean);
+  const median = boundedCount(10n, 1, 2, 0);
+  assert.equal(median.low, median.high);
+  await assert.rejects(partialResult(100, 0.5, async () => { throw new Error('failed'); }, () => 1), /failed/);
+});
+
+test('disk cache recovers missing blocks and closes during computation', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'spark-persist-race-'));
+  const context = new SparkContext(new SparkConf({ master: 'local[1]' }).set('spark.local.dir', directory));
+  t.after(async () => { await context.stop(); await rm(directory, { recursive: true, force: true }); });
+  let calls = 0;
+  const data = context.parallelize([1], 1).map((value) => { calls += 1; return value; })
+    .persist(StorageLevel.DISK_ONLY);
+  await data.collect();
+  const [cacheDirectory] = await readdir(directory);
+  const [block] = (await readdir(join(directory, cacheDirectory))).filter((name) => name.endsWith('.block'));
+  await rm(join(directory, cacheDirectory, block));
+  assert.deepEqual(await data.collect(), [1]);
+  assert.equal(calls, 2);
+  data.unpersist();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const running = context.parallelize([2], 1).map(async (value) => {
+    started.resolve(); await release.promise; return value;
+  }).persist(StorageLevel.DISK_ONLY);
+  const job = running.collect();
+  await started.promise;
+  running.unpersist();
+  release.resolve();
+  assert.deepEqual(await job, [2]);
+  assert.throws(() => data.persist({}), /Unsupported storage level/);
+  await assert.rejects(context.parallelize([() => 1], 1).persist(StorageLevel.DISK_ONLY).collect(),
+    /serializable/);
+});

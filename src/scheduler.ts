@@ -35,11 +35,13 @@ export async function runTasks<T>(options: {
   readonly jobId: number;
   readonly parallelism: number;
   readonly maxFailures?: number;
+  readonly taskTimeoutMs?: number;
   readonly stageId?: number;
   readonly stageForRDD?: (rddId: number) => number | undefined;
   readonly scheduler?: TaskScheduler;
   readonly tasks: readonly PartitionTask<T>[];
   readonly signal?: AbortSignal;
+  readonly onResult?: (partitionId: number, result: T) => void;
 }): Promise<T[]> {
   const controller = new AbortController();
   const onAbort = (): void => controller.abort(options.signal?.reason);
@@ -54,6 +56,7 @@ export async function runTasks<T>(options: {
     {
       parallelism: options.parallelism,
       maxFailures,
+      ...(options.taskTimeoutMs === undefined ? {} : { taskTimeoutMs: options.taskTimeoutMs }),
       ...(options.scheduler === undefined ? {} : { scheduler: options.scheduler }),
       ...(options.stageForRDD === undefined
         ? {}
@@ -73,7 +76,7 @@ export async function runTasks<T>(options: {
       const task = options.tasks[taskIndex];
       if (task === undefined) return;
       try {
-        results[taskIndex] = await runTaskWithRetries({
+        const result = await runTaskWithRetries({
           task,
           jobId: options.jobId,
           stageId: task.stageId ?? options.stageId ?? 0,
@@ -81,6 +84,8 @@ export async function runTasks<T>(options: {
           signal: controller.signal,
           evaluation,
         });
+        results[taskIndex] = result;
+        options.onResult?.(task.partitionId, result);
       } catch (error) {
         if (!failed) firstError = error;
         failed = true;
@@ -126,49 +131,57 @@ export function buildJobPlan(rdd: RDD<unknown>): SparkJobPlan {
   const stages: SparkStagePlan[] = [];
   const stageByRoot = new Map<number, SparkStagePlan>();
   const building = new Set<number>();
+  const pending: {
+    readonly root: RDD<unknown>;
+    readonly kind: SparkStagePlan['kind'];
+    readonly members: Map<number, RDD<unknown>>;
+    readonly parents: RDD<unknown>[];
+    nextParent: number;
+  }[] = [];
 
-  const buildStage = (
-    root: RDD<unknown>,
-    kind: SparkStagePlan['kind'],
-  ): SparkStagePlan => {
-    const existing = stageByRoot.get(root.id);
-    if (existing !== undefined) return existing;
+  const enterStage = (root: RDD<unknown>, kind: SparkStagePlan['kind']): void => {
     if (building.has(root.id)) {
       throw new Error(`RDD lineage contains a cycle at RDD ${root.id}`);
     }
     building.add(root.id);
-
-    const members = new Map<number, RDD<unknown>>();
+    const members = new Map<number, RDD<unknown>>([[root.id, root]]);
     const shuffleParents = new Map<number, RDD<unknown>>();
-    const visitNarrowLineage = (current: RDD<unknown>): void => {
-      if (members.has(current.id)) return;
-      members.set(current.id, current);
-      for (const dependency of current.dependencies) {
-        if (dependency.kind === 'shuffle') {
-          shuffleParents.set(dependency.rdd.id, dependency.rdd);
-        } else {
-          visitNarrowLineage(dependency.rdd);
-        }
+    const lineage = [{ rdd: root, nextDependency: 0 }];
+    while (lineage.length > 0) {
+      const current = lineage.at(-1)!;
+      const dependency = current.rdd.dependencies[current.nextDependency++];
+      if (dependency === undefined) {
+        lineage.pop();
+      } else if (dependency.kind === 'shuffle') {
+        shuffleParents.set(dependency.rdd.id, dependency.rdd);
+      } else if (!members.has(dependency.rdd.id)) {
+        members.set(dependency.rdd.id, dependency.rdd);
+        lineage.push({ rdd: dependency.rdd, nextDependency: 0 });
       }
-    };
-    visitNarrowLineage(root);
-    const parentStages = [...shuffleParents.values()].map((parent) =>
-      buildStage(parent, 'shuffle-map'),
-    );
-    const stage: SparkStagePlan = {
-      stageId: stages.length,
-      kind,
-      rootRDDId: root.id,
-      rddIds: [...members.keys()],
-      numTasks: root.numPartitions,
-      parentStageIds: parentStages.map(({ stageId }) => stageId),
-    };
-    stages.push(stage);
-    stageByRoot.set(root.id, stage);
-    building.delete(root.id);
-    return stage;
+    }
+    pending.push({ root, kind, members, parents: [...shuffleParents.values()], nextParent: 0 });
   };
 
-  const result = buildStage(rdd, 'result');
-  return { rddId: rdd.id, resultStageId: result.stageId, stages };
+  enterStage(rdd, 'result');
+  while (pending.length > 0) {
+    const current = pending.at(-1)!;
+    const parent = current.parents[current.nextParent++];
+    if (parent !== undefined) {
+      if (!stageByRoot.has(parent.id)) enterStage(parent, 'shuffle-map');
+      continue;
+    }
+    const stage: SparkStagePlan = {
+      stageId: stages.length,
+      kind: current.kind,
+      rootRDDId: current.root.id,
+      rddIds: [...current.members.keys()],
+      numTasks: current.root.numPartitions,
+      parentStageIds: current.parents.map((parentRoot) => stageByRoot.get(parentRoot.id)!.stageId),
+    };
+    stages.push(stage);
+    stageByRoot.set(current.root.id, stage);
+    building.delete(current.root.id);
+    pending.pop();
+  }
+  return { rddId: rdd.id, resultStageId: stageByRoot.get(rdd.id)!.stageId, stages };
 }

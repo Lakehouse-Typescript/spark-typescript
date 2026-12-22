@@ -1359,15 +1359,17 @@ test('remote shuffles recover when a worker goes offline', async () => {
   await withRemoteContext(async (context, workers) => {
     const originalFetch = globalThis.fetch;
     let closing;
+    let offlineOrigin;
     globalThis.fetch = async (input, options) => {
       const url = new URL(input instanceof Request ? input.url : input);
       if (/^\/v1\/shuffles\/[^/]+\/[^/]+\/\d+\/\d+\/\d+$/u.test(url.pathname)) {
         if (closing === undefined) {
           const worker = workers.find((entry) => new URL(entry.url).origin === url.origin);
           assert.ok(worker);
+          offlineOrigin = url.origin;
           closing = worker.close();
         }
-        await closing;
+        if (url.origin === offlineOrigin) throw new TypeError('Worker is offline');
       }
       return originalFetch(input, options);
     };

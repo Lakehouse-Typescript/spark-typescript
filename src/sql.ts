@@ -91,7 +91,7 @@ export class SparkSession {
         for await (const row of rows.toLocalIterator(
           request.signal === undefined ? {} : { signal: request.signal },
         )) {
-          validateDataFrameRow(row, columns.length);
+          validateDataFrameRow(row, columns);
           batchRows.push(row);
           if (batchRows.length >= defaultBatchSize) {
             yield makeBatch(batchRows, projection);
@@ -460,14 +460,40 @@ function makeBatch(rows: readonly SqlRow[], projection: readonly number[]): Colu
   };
 }
 
-function validateDataFrameRow(row: SqlRow, columnCount: number): void {
-  if (row.length !== columnCount) {
+function validateDataFrameRow(row: SqlRow, columns: readonly Column[]): void {
+  if (!Array.isArray(row) || row.length !== columns.length) {
     throw invalidArgument('DataFrame row does not match its schema');
   }
   for (let index = 0; index < row.length; index += 1) {
-    if (row[index] === undefined) {
+    const value = row[index];
+    const column = columns[index]!;
+    if (value === undefined || (value === null && column.nullable === false) ||
+      (value !== null && !matchesColumnType(value, column.type))) {
       throw invalidArgument('DataFrame row does not match its schema');
     }
+  }
+}
+
+function matchesColumnType(value: SqlValue, type: Column['type']): boolean {
+  switch (type) {
+    case 'unknown': return true;
+    case 'boolean': return typeof value === 'boolean';
+    case 'string': return typeof value === 'string';
+    case 'integer':
+      return typeof value === 'number' && Number.isInteger(value) &&
+        value >= -0x80000000 && value <= 0x7fffffff;
+    case 'bigint':
+      return typeof value === 'bigint'
+        ? value >= -(1n << 63n) && value < (1n << 63n)
+        : typeof value === 'number' && Number.isSafeInteger(value);
+    case 'double': return typeof value === 'number';
+    case 'timestamp':
+    case 'timestamptz':
+      return value !== null && typeof value === 'object' && value.kind === 'timestamp' &&
+        value.withTimeZone === (type === 'timestamptz');
+    default:
+      return value !== null && typeof value === 'object' &&
+        (value.kind === type || (value.kind === 'interval' && value.type === type));
   }
 }
 

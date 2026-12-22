@@ -2,15 +2,21 @@ import type { Column, SqlRow, TableProvider } from 'spark-sql';
 import {
   Broadcast,
   DoubleAccumulator,
+  HashPartitioner,
   PairRDD,
   RDD,
   SparkConf,
   SparkContext,
   SparkWorkerServer,
+  StatCounter,
+  StorageLevel,
+  PartialResult,
   LongAccumulator,
   none,
   some,
   type Option,
+  type BoundedDouble,
+  type Partitioner,
   type PipeTextEncoding,
   TaskContext,
 } from 'spark-typescript';
@@ -51,10 +57,35 @@ const broadcastValue: readonly number[] = broadcast.value;
 // @ts-expect-error Broadcast instances are created by SparkContext.
 new Broadcast(0, [1, 2, 3], () => undefined);
 const numbers: RDD<number> = context.parallelize([1, 2, 3]);
+const threadedNumbers: RDD<number> = numbers.mapInWorkers((value) => value * 2);
+void threadedNumbers;
 const initialPairs: PairRDD<string, number> = context.parallelizePairs([
   ['one', 1],
   ['two', 2],
 ]);
+const filteredPairs: PairRDD<string, number> = initialPairs
+  .filter(([, value]) => value > 0)
+  .union(initialPairs)
+  .coalesce(2)
+  .repartition(3)
+  .distinct()
+  .sample(false, 1)
+  .sortBy(([key]) => key)
+  .reduceByKey((left, right) => left + right);
+const splitPairs: readonly PairRDD<string, number>[] = initialPairs.randomSplit([1, 2]);
+const partitioner: Partitioner<string> | null = initialPairs.partitionBy(2).partitioner;
+const hashPartitioner: Partitioner<string> = new HashPartitioner<string>(2);
+const stored: RDD<number> = context.parallelize([1, 2]).persist(StorageLevel.MEMORY_AND_DISK);
+const level: StorageLevel = stored.getStorageLevel();
+const estimate: Promise<PartialResult<BoundedDouble>> = stored.countApprox(100, 0.95);
+const groupedEstimate: Promise<PartialResult<ReadonlyMap<number, BoundedDouble>>> =
+  stored.countByValueApprox(100);
+// @ts-expect-error Partial results are created by approximate actions.
+new PartialResult();
+void partitioner;
+void hashPartitioner;
+void filteredPairs;
+void splitPairs;
 const unionedNumbers: RDD<number> = context.union([
   numbers,
   context.emptyRDD<number>(),
@@ -110,6 +141,14 @@ const joinedPairs: PairRDD<string, readonly [bigint, Option<string>]> =
 const presentText: Option<string> = some('present');
 const absentText: Option<string> = none;
 const count: Promise<bigint> = reduced.count();
+const numericStats: Promise<StatCounter> = numbers.stats();
+const numericSum: Promise<number> = numbers.sum();
+const histogram: Promise<readonly [readonly number[], readonly bigint[]]> = numbers.histogram(4);
+// @ts-expect-error Numeric actions require number elements.
+numbers.map(String).mean();
+void numericStats;
+void numericSum;
+void histogram;
 const partitionRows: Promise<number[][]> = numbers.collectPartitions();
 const treeTotal: Promise<number> = numbers.treeAggregate(
   0,

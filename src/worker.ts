@@ -1,12 +1,13 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer, type ServerOptions as HttpsServerOptions } from 'node:https';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { deserialize, serialize } from 'node:v8';
 import { SparkError, invalidArgument } from './errors.js';
 import { validateSampleFraction } from './sampling.js';
 import { INTERNAL_FACTORY_TOKEN } from './internal.js';
-import { createRemoteFunction, executeRemotePlan } from './remote.js';
+import { createRemoteFunction, executeRemotePlan, withRemoteTaskScope } from './remote.js';
 import type {
   RemoteBroadcastCapture,
   RemoteFunctionDescriptor,
@@ -14,12 +15,13 @@ import type {
   RemoteShuffleRDDSource,
   RemoteShuffleOutputDescriptor,
 } from './remote.js';
-import { TaskContext } from './execution.js';
+import { collectAsync, isPromiseLike, TaskContext } from './execution.js';
 import { ShuffleBlockStore, validateShuffleBlockAddress } from './shuffle-store.js';
 import type { ShuffleBlockAddress } from './shuffle-store.js';
 import { ShuffleFetchError } from './shuffle-fetch.js';
 import { SparkKeyMap } from './key-map.js';
 import { defaultPartition } from './pair-rdd.js';
+import { isLoopbackHost } from './network.js';
 
 export interface SparkWorkerServerOptions {
   readonly host?: string;
@@ -29,15 +31,25 @@ export interface SparkWorkerServerOptions {
   readonly maxRequestBytes?: number;
   readonly maxResponseBytes?: number;
   readonly shuffleDirectory?: string;
+  readonly tls?: HttpsServerOptions;
+  readonly allowInsecureHttp?: boolean;
+  readonly contextLeaseMs?: number;
 }
 
 interface RemoteTaskRequest {
+  readonly contextId?: string;
   readonly jobId: number;
   readonly stageId: number;
   readonly partitionId: number;
   readonly attemptNumber: number;
   readonly plan: RemoteRDDPlan;
   readonly shuffleOutput?: RemoteShuffleOutputDescriptor;
+}
+
+interface ContextLease {
+  lastSeen: number;
+  readonly tasks: Map<AbortController, Promise<void>>;
+  expiring?: Promise<void>;
 }
 
 interface RemoteBroadcastRequest extends RemoteBroadcastCapture {
@@ -60,6 +72,10 @@ export class SparkWorkerServer {
   readonly #maxRequestBytes: number;
   readonly #maxResponseBytes: number;
   readonly #activeTasks = new Set<AbortController>();
+  readonly #taskCompletions = new Map<AbortController, Promise<void>>();
+  readonly #contextLeases = new Map<string, ContextLease>();
+  readonly #contextLeaseMs: number;
+  #leaseTimer: NodeJS.Timeout | undefined;
   readonly #broadcastValues = new Map<string, unknown>();
   #completedTasks = 0;
   #broadcastUploadCount = 0;
@@ -74,24 +90,35 @@ export class SparkWorkerServer {
     this.#authToken = Buffer.from(options.authToken);
     this.#maxRequestBytes = options.maxRequestBytes ?? 64 * 1024 * 1024;
     this.#maxResponseBytes = options.maxResponseBytes ?? 64 * 1024 * 1024;
+    this.#contextLeaseMs = options.contextLeaseMs ?? 120_000;
   }
 
   static async start(options: SparkWorkerServerOptions): Promise<SparkWorkerServer> {
     validateOptions(options);
-    const shuffleStore = await ShuffleBlockStore.create(options.shuffleDirectory);
     let worker: SparkWorkerServer;
-    const server = createServer((request, response) => {
-      void handleRequest(request, response, () => worker.#authToken, (controller) => {
+    const handle = (request: IncomingMessage, response: ServerResponse): void => {
+      void handleRequest(request, response, () => worker.#authToken, (controller, contextId) => {
         if (worker.#closed) {
           controller.abort(new SparkError('CONTEXT_STOPPED', 'Worker server is closing'));
           return () => undefined;
         }
+        const lease = contextId === undefined ? undefined : worker.#touchContext(contextId);
         worker.#activeTasks.add(controller);
-        return () => worker.#activeTasks.delete(controller);
+        let finish!: () => void;
+        const completion = new Promise<void>((resolve) => { finish = resolve; });
+        worker.#taskCompletions.set(controller, completion);
+        lease?.tasks.set(controller, completion);
+        return () => {
+          worker.#activeTasks.delete(controller);
+          worker.#taskCompletions.delete(controller);
+          lease?.tasks.delete(controller);
+          finish();
+        };
       }, () => {
         worker.#completedTasks += 1;
       },
       (contextId, id, value) => {
+        worker.#touchContext(contextId);
         worker.#broadcastValues.set(workerBroadcastKey(contextId, id), value);
         worker.#broadcastUploadCount += 1;
       },
@@ -102,16 +129,9 @@ export class SparkWorkerServer {
         }
         return worker.#broadcastValues.get(key);
       },
-      (contextId, id) => {
-        if (id !== undefined) {
-          worker.#broadcastValues.delete(workerBroadcastKey(contextId, id));
-          return;
-        }
-        const prefix = `${contextId}:`;
-        for (const key of worker.#broadcastValues.keys()) {
-          if (key.startsWith(prefix)) worker.#broadcastValues.delete(key);
-        }
-      },
+      (contextId, id) => worker.#deleteBroadcasts(contextId, id),
+      (contextId) => { worker.#touchContext(contextId); },
+      (contextId) => worker.#releaseContext(contextId),
       worker.#shuffleStore,
       {
         ...options,
@@ -122,7 +142,10 @@ export class SparkWorkerServer {
         if (!response.headersSent) response.writeHead(500);
         response.end();
       });
-    });
+    };
+    const server = options.tls === undefined
+      ? createServer(handle) : createHttpsServer(options.tls, handle);
+    const shuffleStore = await ShuffleBlockStore.create(options.shuffleDirectory);
     worker = new SparkWorkerServer(server, shuffleStore, options);
     const host = options.host ?? '127.0.0.1';
     const port = options.port ?? 0;
@@ -153,7 +176,10 @@ export class SparkWorkerServer {
           ? '127.0.0.1'
           : bound.address),
     );
-    worker.#url = `http://${urlHost}:${bound.port}`;
+    worker.#url = `${options.tls === undefined ? 'http' : 'https'}://${urlHost}:${bound.port}`;
+    worker.#leaseTimer = setInterval(() => worker.#expireContexts(),
+      Math.max(10, Math.min(30_000, Math.floor(worker.#contextLeaseMs / 3))));
+    worker.#leaseTimer.unref();
     return worker;
   }
 
@@ -177,9 +203,71 @@ export class SparkWorkerServer {
     return this.#broadcastUploadCount;
   }
 
+  #touchContext(contextId: string): ContextLease {
+    validateWorkerContextId(contextId);
+    let lease = this.#contextLeases.get(contextId);
+    if (lease === undefined) {
+      lease = { lastSeen: Date.now(), tasks: new Map() };
+      this.#contextLeases.set(contextId, lease);
+    }
+    if (lease.expiring !== undefined) {
+      throw new SparkError('CONTEXT_STOPPED', 'Worker context is being released');
+    }
+    lease.lastSeen = Date.now();
+    return lease;
+  }
+
+  #deleteBroadcasts(contextId: string, id?: number): void {
+    if (id !== undefined) {
+      this.#broadcastValues.delete(workerBroadcastKey(contextId, id));
+      return;
+    }
+    const prefix = `${contextId}:`;
+    for (const key of this.#broadcastValues.keys()) {
+      if (key.startsWith(prefix)) this.#broadcastValues.delete(key);
+    }
+  }
+
+  #releaseContext(contextId: string): Promise<void> {
+    validateWorkerContextId(contextId);
+    let lease = this.#contextLeases.get(contextId);
+    if (lease === undefined) {
+      lease = { lastSeen: 0, tasks: new Map() };
+      this.#contextLeases.set(contextId, lease);
+    }
+    if (lease.expiring !== undefined) return lease.expiring;
+    const current = lease;
+    const pending = (async () => {
+      for (const task of current.tasks.keys()) {
+        task.abort(new SparkError('CONTEXT_STOPPED', 'Worker context lease expired'));
+      }
+      await Promise.all(current.tasks.values());
+      await this.#shuffleStore.deleteContext(contextId);
+      this.#deleteBroadcasts(contextId);
+    })();
+    current.expiring = pending;
+    void pending.then(() => {
+      if (this.#contextLeases.get(contextId) === current) this.#contextLeases.delete(contextId);
+    }, () => {
+      delete current.expiring;
+      current.lastSeen = 0;
+    });
+    return pending;
+  }
+
+  #expireContexts(): void {
+    const cutoff = Date.now() - this.#contextLeaseMs;
+    for (const [id, lease] of this.#contextLeases) {
+      if (lease.lastSeen <= cutoff && lease.expiring === undefined) {
+        void this.#releaseContext(id).catch(() => undefined);
+      }
+    }
+  }
+
   close(): Promise<void> {
     if (this.#closePromise !== undefined) return this.#closePromise;
     this.#closed = true;
+    if (this.#leaseTimer !== undefined) clearInterval(this.#leaseTimer);
     this.#closePromise = Promise.resolve().then(() => this.#finishClose());
     for (const task of this.#activeTasks) {
       task.abort(new SparkError('CONTEXT_STOPPED', 'Worker server is closing'));
@@ -193,6 +281,10 @@ export class SparkWorkerServer {
     });
     this.#server.closeAllConnections();
     await closed;
+    await Promise.all(this.#taskCompletions.values());
+    await Promise.allSettled([...this.#contextLeases.values()].flatMap((lease) =>
+      lease.expiring === undefined ? [] : [lease.expiring]));
+    this.#contextLeases.clear();
     this.#broadcastValues.clear();
     await this.#shuffleStore.close();
   }
@@ -202,11 +294,13 @@ async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
   getToken: () => Buffer | undefined,
-  registerTask: (controller: AbortController) => () => void,
+  registerTask: (controller: AbortController, contextId?: string) => () => void,
   recordCompletion: () => void,
   storeBroadcast: (contextId: string, id: number, value: unknown) => void,
   getBroadcast: (contextId: string, id: number) => unknown,
   deleteBroadcasts: (contextId: string, id?: number) => void,
+  touchContext: (contextId: string) => void,
+  releaseContext: (contextId: string) => Promise<void>,
   shuffleStore: ShuffleBlockStore,
   options: SparkWorkerServerOptions,
 ): Promise<void> {
@@ -214,6 +308,27 @@ async function handleRequest(
   if (request.method === 'GET' && url.pathname === '/health' && url.search.length === 0) {
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end('{"status":"ok"}');
+    return;
+  }
+
+  const contextMatch = /^\/v1\/contexts\/([A-Za-z0-9_-]{1,128})$/u.exec(url.pathname);
+  if ((request.method === 'PUT' || request.method === 'DELETE') &&
+    contextMatch !== null && url.search.length === 0) {
+    if (!isAuthorizedRequest(request, getToken)) {
+      request.resume();
+      response.writeHead(401);
+      response.end();
+      return;
+    }
+    try {
+      if (request.method === 'PUT') touchContext(contextMatch[1]!);
+      else await releaseContext(contextMatch[1]!);
+    } catch (error) {
+      sendError(response, 409, error instanceof Error ? error.message : String(error));
+      return;
+    }
+    response.writeHead(204);
+    response.end();
     return;
   }
 
@@ -263,6 +378,7 @@ async function handleRequest(
     try {
       const block = deserialize(body) as RemoteShuffleBlockUpload;
       validateShuffleBlockUpload(block);
+      touchContext(block.address.contextId);
       await shuffleStore.write(block.address, body);
     } catch (error) {
       const status = error instanceof SparkError && error.code === 'INVALID_ARGUMENT'
@@ -277,7 +393,7 @@ async function handleRequest(
   }
 
   if (request.method === 'GET' && url.search.length === 0) {
-    const match = /^\/v1\/shuffles\/([^/]+)\/([^/]+)\/(\d+)\/(\d+)\/(\d+)$/u
+    const match = /^\/v1\/shuffles\/([^/]+)\/([^/]+)\/(\d+)\/(\d+)\/(\d+)(?:\/(\d+))?$/u
       .exec(url.pathname);
     if (match !== null) {
       if (!isAuthorizedRequest(request, getToken)) {
@@ -292,10 +408,12 @@ async function handleRequest(
         mapPartitionId: Number(match[3]),
         attemptNumber: Number(match[4]),
         reducePartitionId: Number(match[5]),
+        ...(match[6] === undefined ? {} : { chunkIndex: Number(match[6]) }),
       } satisfies ShuffleBlockAddress;
       let block: Buffer | undefined;
       try {
         validateShuffleBlockAddress(address);
+        touchContext(address.contextId);
         block = await shuffleStore.read(address);
       } catch (error) {
         sendError(response, 400, error instanceof Error ? error.message : String(error));
@@ -404,7 +522,7 @@ async function handleRequest(
   }
 
   const controller = new AbortController();
-  const unregister = registerTask(controller);
+  const unregister = registerTask(controller, task.contextId ?? task.shuffleOutput?.contextId);
   if (request.aborted || response.destroyed) {
     controller.abort(new Error('Client disconnected'));
   } else {
@@ -422,8 +540,8 @@ async function handleRequest(
       attemptNumber: task.attemptNumber,
       signal: controller.signal,
     });
-    const remoteResult = await TaskContext.run(context, () =>
-      executeRemotePlan(
+    const taskResult = await TaskContext.run(context, () => withRemoteTaskScope(async () => {
+      const values = await executeRemotePlan(
         task.plan,
         task.plan.source.kind === 'parallelized' ? 0 : task.partitionId,
         task.partitionId,
@@ -435,27 +553,32 @@ async function handleRequest(
           options.authToken,
           options.maxResponseBytes ?? 64 * 1024 * 1024,
         ),
-      ),
-    );
-    let result = remoteResult;
-    if (task.shuffleOutput !== undefined) {
-      await TaskContext.run(context, () =>
-        writeShufflePartitions(
+        shuffleStore,
+      );
+      if (task.shuffleOutput !== undefined) {
+        const shuffleResult = await writeShufflePartitions(
           task,
-          remoteResult,
+          values,
           shuffleStore,
           getBroadcast,
           options.maxRequestBytes ?? 64 * 1024 * 1024,
           options.maxResponseBytes ?? 64 * 1024 * 1024,
           controller.signal,
-        ),
-      );
-      result = task.shuffleOutput.partitionMode === 'roundRobin' ? [remoteResult.length] : [];
-    }
+        );
+        return {
+          result: task.shuffleOutput.partitionMode === 'roundRobin'
+            ? [shuffleResult.recordCount]
+            : [],
+          blockCounts: shuffleResult.blockCounts,
+        };
+      }
+      return { result: await collectAsync(values, controller.signal) };
+    }));
     controller.signal.throwIfAborted();
     const payload = serialize({
       ok: true,
-      result,
+      result: taskResult.result,
+      ...(taskResult.blockCounts === undefined ? {} : { blockCounts: taskResult.blockCounts }),
       accumulatorUpdates: context._getRemoteAccumulatorUpdates(),
     });
     if (payload.byteLength > (options.maxResponseBytes ?? 64 * 1024 * 1024)) {
@@ -515,15 +638,15 @@ function validateShuffleBlockUpload(value: RemoteShuffleBlockUpload): void {
 
 async function writeShufflePartitions(
   task: RemoteTaskRequest,
-  values: readonly unknown[],
+  values: AsyncIterable<unknown>,
   shuffleStore: ShuffleBlockStore,
   getBroadcast: (contextId: string, id: number) => unknown,
   maxRequestBytes: number,
   maxResponseBytes: number,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<{ readonly blockCounts: readonly number[]; readonly recordCount: number }> {
   const output = task.shuffleOutput;
-  if (output === undefined) return;
+  if (output === undefined) return { blockCounts: [], recordCount: 0 };
   const partitioner = output.partitioner === undefined
     ? undefined
     : createRemoteFunction(output.partitioner, getBroadcast);
@@ -534,13 +657,98 @@ async function writeShufflePartitions(
   const mergeValue = mapSideCombine === undefined
     ? undefined
     : createRemoteFunction(mapSideCombine.mergeValue, getBroadcast);
-  const buckets = Array.from({ length: output.numPartitions }, () => [] as unknown[]);
+  const buckets = new Map<number, unknown[]>();
   const combiners = mapSideCombine === undefined
     ? undefined
     : Array.from({ length: output.numPartitions }, () => new SparkKeyMap<unknown, unknown>());
+  const blockCounts = Array.from({ length: output.numPartitions }, () => 0);
+  const maxBufferedBytes = Math.max(1, Math.min(
+    output.maxBufferedBytes ?? 1024 * 1024,
+    maxRequestBytes,
+    maxResponseBytes,
+  ));
+  let bufferedBytes = 0;
+  let recordCount = 0;
   let nextRoundRobinPartition = task.partitionId % output.numPartitions;
-  for (const value of values) {
-    signal.throwIfAborted();
+  const flushBuckets = async (): Promise<void> => {
+    for (const [reducePartitionId, records] of buckets) {
+      if (records.length === 0) continue;
+      signal.throwIfAborted();
+      const chunkIndex = blockCounts[reducePartitionId]!;
+      const address: ShuffleBlockAddress = {
+        contextId: output.contextId,
+        shuffleId: output.shuffleId,
+        mapPartitionId: task.partitionId,
+        attemptNumber: task.attemptNumber,
+        reducePartitionId,
+        chunkIndex,
+      };
+      const body = serialize({ address, records });
+      if (body.byteLength > maxRequestBytes || body.byteLength > maxResponseBytes) {
+        throw new SparkError(
+          'INVALID_ARGUMENT',
+          'Remote shuffle block exceeds the configured worker byte limit',
+        );
+      }
+      await shuffleStore.write(address, body);
+      blockCounts[reducePartitionId] = chunkIndex + 1;
+    }
+    buckets.clear();
+    bufferedBytes = 0;
+  };
+  const addRecord = (target: number, value: unknown, size: number): void => {
+    let records = buckets.get(target);
+    if (records === undefined) {
+      records = [];
+      buckets.set(target, records);
+    }
+    records.push(value);
+    bufferedBytes += size;
+  };
+  const appendValues = async (): Promise<void> => {
+    if (combiners === undefined) {
+      for await (const value of values) {
+        signal.throwIfAborted();
+        const target = output.partitionMode === 'roundRobin'
+          ? nextRoundRobinPartition
+          : await getTarget(value);
+        if (output.partitionMode === 'roundRobin') {
+          nextRoundRobinPartition = (nextRoundRobinPartition + 1) % output.numPartitions;
+        }
+        const size = serialize(value).byteLength + 64;
+        if (bufferedBytes > 0 && bufferedBytes + size > maxBufferedBytes) {
+          await flushBuckets();
+        }
+        addRecord(target, value, size);
+        recordCount += 1;
+        if (bufferedBytes >= maxBufferedBytes) await flushBuckets();
+      }
+      return;
+    }
+    for await (const value of values) {
+      signal.throwIfAborted();
+      const target = await getTarget(value);
+      const pair = value as readonly [unknown, unknown];
+      const group = combiners[target]!;
+      const pending = group.has(pair[0])
+        ? mergeValue!(group.get(pair[0]), pair[1])
+        : createCombiner!(pair[1]);
+      group.set(pair[0], isPromiseLike(pending) ? await pending : pending);
+      recordCount += 1;
+    }
+    for (let target = 0; target < combiners.length; target += 1) {
+      for (const [key, value] of combiners[target]!) {
+        const record = [key, value];
+        const size = serialize(record).byteLength + 64;
+        if (bufferedBytes > 0 && bufferedBytes + size > maxBufferedBytes) {
+          await flushBuckets();
+        }
+        addRecord(target, record, size);
+        if (bufferedBytes >= maxBufferedBytes) await flushBuckets();
+      }
+    }
+  };
+  const getTarget = async (value: unknown): Promise<number> => {
     let target: unknown;
     if (output.partitionMode === 'roundRobin') {
       target = nextRoundRobinPartition;
@@ -559,78 +767,37 @@ async function writeShufflePartitions(
         `Partitioner returned ${String(target)}; expected an index from 0 to ${output.numPartitions - 1}`,
       );
     }
-    if (combiners === undefined) {
-      buckets[target]!.push(value);
-    } else {
-      const pair = value as readonly [unknown, unknown];
-      const group = combiners[target]!;
-      if (group.has(pair[0])) {
-        group.set(pair[0], await mergeValue!(group.get(pair[0]), pair[1]));
-      } else {
-        group.set(pair[0], await createCombiner!(pair[1]));
-      }
-    }
-  }
-  if (combiners !== undefined) {
-    for (let target = 0; target < combiners.length; target += 1) {
-      for (const [key, value] of combiners[target]!) buckets[target]!.push([key, value]);
-    }
-  }
-  for (let reducePartitionId = 0; reducePartitionId < buckets.length; reducePartitionId += 1) {
-    signal.throwIfAborted();
-    const address: ShuffleBlockAddress = {
-      contextId: output.contextId,
-      shuffleId: output.shuffleId,
-      mapPartitionId: task.partitionId,
-      attemptNumber: task.attemptNumber,
-      reducePartitionId,
-    };
-    const body = serialize({ address, records: buckets[reducePartitionId] });
-    if (body.byteLength > maxRequestBytes || body.byteLength > maxResponseBytes) {
-      throw new SparkError(
-        'INVALID_ARGUMENT',
-        'Remote shuffle block exceeds the configured worker byte limit',
-      );
-    }
-    await shuffleStore.write(address, body);
-  }
+    return target;
+  };
+  await appendValues();
+  await flushBuckets();
+  return { blockCounts, recordCount };
 }
 
-async function readShufflePartition(
+async function* readShufflePartition(
   source: Extract<RemoteRDDPlan['source'], { readonly kind: 'shuffle' }>,
   signal: AbortSignal,
   authToken: string,
   maxResponseBytes: number,
-): Promise<readonly unknown[]> {
-  const blocks = new Array<readonly unknown[]>(source.mapOutputs.length);
-  let nextBlock = 0;
-  let firstError: unknown;
-  const readWorker = async (): Promise<void> => {
-    while (!signal.aborted && firstError === undefined) {
-      const blockIndex = nextBlock;
-      nextBlock += 1;
-      const mapOutput = source.mapOutputs[blockIndex];
-      if (mapOutput === undefined) return;
-      try {
-        blocks[blockIndex] = await readShuffleBlock(
-          source,
-          mapOutput,
-          signal,
-          authToken,
-          maxResponseBytes,
-        );
-      } catch (error) {
-        if (firstError === undefined) firstError = error;
-      }
+): AsyncGenerator<unknown, void, unknown> {
+  for (const mapOutput of source.mapOutputs) {
+    signal.throwIfAborted();
+    const storedPartition = (source.reducePartitionId + (mapOutput.roundRobinOffset ?? 0)) %
+      source.numPartitions;
+    const blockCount = mapOutput.blockCounts?.[storedPartition] ?? 1;
+    for (let chunkIndex = 0; chunkIndex < blockCount; chunkIndex += 1) {
+      signal.throwIfAborted();
+      const block = await readShuffleBlock(
+        source,
+        mapOutput,
+        signal,
+        authToken,
+        maxResponseBytes,
+        chunkIndex,
+      );
+      yield* block;
     }
-  };
-  await Promise.all(Array.from(
-    { length: Math.min(16, source.mapOutputs.length) },
-    () => readWorker(),
-  ));
-  if (firstError !== undefined) throw firstError;
-  signal.throwIfAborted();
-  return blocks.flat();
+  }
 }
 
 async function readShuffleBlock(
@@ -639,18 +806,21 @@ async function readShuffleBlock(
   signal: AbortSignal,
   authToken: string,
   maxResponseBytes: number,
+  chunkIndex: number,
 ): Promise<readonly unknown[]> {
   signal.throwIfAborted();
   const reducePartitionId = (source.reducePartitionId + (mapOutput.roundRobinOffset ?? 0)) %
     source.numPartitions;
-  const path = [
+  const pathParts = [
     'v1/shuffles',
     encodeURIComponent(source.contextId),
     encodeURIComponent(source.shuffleId),
     String(mapOutput.mapPartitionId),
     String(mapOutput.attemptNumber),
     String(reducePartitionId),
-  ].join('/');
+  ];
+  if (chunkIndex > 0) pathParts.push(String(chunkIndex));
+  const path = pathParts.join('/');
   const failure = {
     contextId: source.contextId,
     shuffleId: source.shuffleId,
@@ -695,7 +865,8 @@ async function readShuffleBlock(
     block.address.shuffleId !== source.shuffleId ||
     block.address.mapPartitionId !== mapOutput.mapPartitionId ||
     block.address.attemptNumber !== mapOutput.attemptNumber ||
-    block.address.reducePartitionId !== reducePartitionId) {
+    block.address.reducePartitionId !== reducePartitionId ||
+    (block.address.chunkIndex ?? 0) !== chunkIndex) {
     throw invalidArgument('Shuffle worker returned a block with mismatched identifiers');
   }
   return block.records;
@@ -731,6 +902,12 @@ function workerBroadcastKey(contextId: string, id: number): string {
   return `${contextId}:${id}`;
 }
 
+function validateWorkerContextId(contextId: string): void {
+  if (typeof contextId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/u.test(contextId)) {
+    throw invalidArgument('Worker context identifier is invalid');
+  }
+}
+
 function validateOptions(options: SparkWorkerServerOptions): void {
   if (options === null || typeof options !== 'object') {
     throw invalidArgument('Worker options must be an object');
@@ -753,6 +930,23 @@ function validateOptions(options: SparkWorkerServerOptions): void {
   }
   if (options.host !== undefined && options.host.trim().length === 0) {
     throw invalidArgument('Worker host must not be empty');
+  }
+  if (options.allowInsecureHttp !== undefined && typeof options.allowInsecureHttp !== 'boolean') {
+    throw invalidArgument('Worker allowInsecureHttp must be a boolean');
+  }
+  if (options.contextLeaseMs !== undefined &&
+    (!Number.isSafeInteger(options.contextLeaseMs) ||
+      options.contextLeaseMs < 100 || options.contextLeaseMs > 2_147_483_647)) {
+    throw invalidArgument('Worker contextLeaseMs must be between 100 and 2147483647');
+  }
+  if (options.tls !== undefined && (options.tls === null ||
+    typeof options.tls !== 'object' ||
+    (options.tls.pfx === undefined && (options.tls.key === undefined || options.tls.cert === undefined)))) {
+    throw invalidArgument('Worker TLS requires a key and certificate or a PFX');
+  }
+  if (options.tls === undefined && !options.allowInsecureHttp &&
+    !isLoopbackHost(options.host ?? '127.0.0.1')) {
+    throw invalidArgument('Worker HTTP outside loopback requires allowInsecureHttp or TLS');
   }
   if (options.shuffleDirectory !== undefined &&
     (typeof options.shuffleDirectory !== 'string' ||
@@ -811,6 +1005,7 @@ async function readRequestBody(
 }
 
 function validateTaskRequest(task: RemoteTaskRequest): void {
+  if (task?.contextId !== undefined) validateWorkerContextId(task.contextId);
   for (const [name, value] of [
     ['jobId', task?.jobId],
     ['stageId', task?.stageId],
@@ -953,6 +1148,9 @@ function validateRemoteTaskOperations(
     }
     if (operation.kind === 'sortByKey') {
       if (typeof operation.ascending !== 'boolean' ||
+        (operation.memoryLimitBytes !== undefined &&
+          (typeof operation.memoryLimitBytes !== 'number' ||
+            !Number.isSafeInteger(operation.memoryLimitBytes) || operation.memoryLimitBytes < 1)) ||
         (operation.fn !== undefined && (!isRecord(operation.fn) ||
           typeof operation.fn.source !== 'string' || !isRecord(operation.fn.captures)))) {
         throw invalidArgument('Remote sort operation is invalid');
@@ -1128,6 +1326,10 @@ function validateRemoteShuffleSource(
       !Number.isSafeInteger(mapOutput.attemptNumber) || mapOutput.attemptNumber < 0 ||
       (mapOutput.recordCount !== undefined &&
         (!Number.isSafeInteger(mapOutput.recordCount) || (mapOutput.recordCount as number) < 0)) ||
+      (mapOutput.blockCounts !== undefined &&
+        (!Array.isArray(mapOutput.blockCounts) || mapOutput.blockCounts.length !== value.numPartitions ||
+          mapOutput.blockCounts.some((count) => typeof count !== 'number' ||
+            !Number.isSafeInteger(count) || count < 0))) ||
       (mapOutput.roundRobinOffset !== undefined &&
         (!Number.isSafeInteger(mapOutput.roundRobinOffset) ||
           (mapOutput.roundRobinOffset as number) < 0 ||
@@ -1152,7 +1354,9 @@ function validateShuffleOutput(value: RemoteShuffleOutputDescriptor): void {
   if (!isRecord(value) || typeof value.contextId !== 'string' ||
     typeof value.shuffleId !== 'string' || !Number.isSafeInteger(value.numPartitions) ||
     value.numPartitions < 1 ||
-    (value.partitionMode !== 'pairs' && value.partitionMode !== 'roundRobin')) {
+    (value.partitionMode !== 'pairs' && value.partitionMode !== 'roundRobin') ||
+    (value.maxBufferedBytes !== undefined &&
+      (!Number.isSafeInteger(value.maxBufferedBytes) || value.maxBufferedBytes < 1))) {
     throw invalidArgument('Remote shuffle output descriptor is invalid');
   }
   validateShuffleBlockAddress({

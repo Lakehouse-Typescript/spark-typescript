@@ -48,7 +48,7 @@ test('pipe handles backpressure and reports writer failures', async () => {
   await assert.rejects(collect(pipePartition(items(), [join(tmpdir(), 'missing-spark-command')], {}, signal)));
 });
 
-test('pipe cancels blocked input and detects a process closing early', async () => {
+test('pipe cancels blocked input when a command exits early', async () => {
   const controller = new AbortController();
   controller.abort(new Error('cancelled'));
   await assert.rejects(collect(pipePartition(items(), node(''), {}, controller.signal)), /cancelled/);
@@ -58,8 +58,7 @@ test('pipe cancels blocked input and detects a process closing early', async () 
     next() { return new Promise(() => {}); },
     async return() { closed = true; return { done: true }; },
   };
-  await assert.rejects(collect(pipePartition(blocked, node('process.exit(0)'), {}, signal)),
-    /closed before reading all input/);
+  assert.deepEqual(await collect(pipePartition(blocked, node('process.exit(0)'), {}, signal)), []);
   assert.equal(closed, true);
 });
 

@@ -55,12 +55,12 @@ export class LongAccumulator {
   }
 
   /** @internal */
-  _combineTaskUpdate(existing: unknown, value: unknown): unknown {
+  _combineTaskUpdate(existing: unknown, value: unknown, count: bigint): unknown {
     const previous = existing as LongTaskUpdate | undefined;
     const amount = value as bigint;
     return {
       sum: BigInt.asIntN(64, (previous?.sum ?? 0n) + amount),
-      count: BigInt.asIntN(64, (previous?.count ?? 0n) + 1n),
+      count: BigInt.asIntN(64, (previous?.count ?? 0n) + count),
     } satisfies LongTaskUpdate;
   }
 
@@ -135,12 +135,12 @@ export class DoubleAccumulator {
   }
 
   /** @internal */
-  _combineTaskUpdate(existing: unknown, value: unknown): unknown {
+  _combineTaskUpdate(existing: unknown, value: unknown, count: bigint): unknown {
     const previous = existing as DoubleTaskUpdate | undefined;
     const amount = value as number;
     return {
       sum: (previous?.sum ?? 0) + amount,
-      count: BigInt.asIntN(64, (previous?.count ?? 0n) + 1n),
+      count: BigInt.asIntN(64, (previous?.count ?? 0n) + count),
     } satisfies DoubleTaskUpdate;
   }
 

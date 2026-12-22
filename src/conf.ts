@@ -4,8 +4,11 @@ export interface SparkConfOptions {
   readonly appName?: string;
   readonly master?: string;
   readonly defaultParallelism?: number;
+  readonly taskTimeoutMs?: number;
   readonly executorUrls?: readonly string[];
   readonly executorToken?: string;
+  readonly allowInsecureHttp?: boolean;
+  readonly executorHeartbeatIntervalMs?: number;
 }
 
 /** Mutable Spark configuration with chainable setters. */
@@ -18,11 +21,20 @@ export class SparkConf {
     if (options.defaultParallelism !== undefined) {
       this.set('spark.default.parallelism', String(options.defaultParallelism));
     }
+    if (options.taskTimeoutMs !== undefined) {
+      this.set('spark.task.timeoutMs', String(options.taskTimeoutMs));
+    }
     if (options.executorUrls !== undefined) {
       this.set('spark.executor.urls', options.executorUrls.join(','));
     }
     if (options.executorToken !== undefined) {
       this.set('spark.executor.token', options.executorToken);
+    }
+    if (options.allowInsecureHttp !== undefined) {
+      this.set('spark.executor.allowInsecureHttp', String(options.allowInsecureHttp));
+    }
+    if (options.executorHeartbeatIntervalMs !== undefined) {
+      this.set('spark.executor.heartbeatIntervalMs', String(options.executorHeartbeatIntervalMs));
     }
   }
 

@@ -74,6 +74,7 @@ export async function* pipePartition<T>(
       ...(workingDirectory === undefined ? {} : { cwd: workingDirectory }),
       env: { ...process.env, ...options.env },
       shell: false,
+      detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch (error) {
@@ -128,23 +129,40 @@ export async function* pipePartition<T>(
   });
   const writeController = new AbortController();
   const writeSignal = AbortSignal.any([signal, writeController.signal]);
+  const commandExited = new SparkError('TASK_FAILED', 'Piped command exited');
   let inputIterator: AsyncIterator<T> | undefined;
   let writerError: unknown;
   let writerFinished = false;
   let stopWriter = false;
   let killTimer: NodeJS.Timeout | undefined;
+  const signalProcess = (signalName: NodeJS.Signals): void => {
+    try {
+      if (process.platform !== 'win32' && child.pid !== undefined) {
+        process.kill(-child.pid, signalName);
+      } else if (child.exitCode === null && child.signalCode === null) {
+        child.kill(signalName);
+      }
+    } catch (error) {
+      if (error === null || typeof error !== 'object' || !('code' in error) ||
+        error.code !== 'ESRCH') throw error;
+    }
+  };
   const terminate = (): void => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    child.kill('SIGTERM');
+    signalProcess('SIGTERM');
     if (killTimer === undefined) {
-      killTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill('SIGKILL');
-        }
-      }, 1000);
+      killTimer = setTimeout(() => signalProcess('SIGKILL'), 1000);
       killTimer.unref();
     }
   };
+  child.once('exit', () => {
+    // A descendant may still hold the output streams open after the command exits.
+    if (!writerFinished) {
+      stopWriter = true;
+      writeController.abort(commandExited);
+      void inputIterator?.return?.()?.catch(() => undefined);
+    }
+    if (process.platform !== 'win32') terminate();
+  });
   const abortProcess = (): void => terminate();
   signal.addEventListener('abort', abortProcess, { once: true });
   if (signal.aborted) abortProcess();
@@ -203,7 +221,6 @@ export async function* pipePartition<T>(
   })();
 
   let completed = false;
-  let inputWasIncomplete = false;
   try {
     for await (const line of outputLines) {
       signal.throwIfAborted();
@@ -211,7 +228,6 @@ export async function* pipePartition<T>(
     }
     const result = await closed;
     if (!writerFinished) {
-      inputWasIncomplete = true;
       writeController.abort(new SparkError(
         'TASK_FAILED',
         'Piped process closed before all input was written',
@@ -223,14 +239,11 @@ export async function* pipePartition<T>(
       await writer;
     }
     signal.throwIfAborted();
-    if (inputWasIncomplete) {
-      throw new SparkError(
-        'TASK_FAILED',
-        `Piped command ${command.join(' ')} closed before reading all input`,
-      );
-    }
     if (processError !== undefined) throw processError;
-    if (writerError !== undefined) throw writerError;
+    if (writerError !== undefined && writerError !== commandExited &&
+      !(writerError instanceof Error && 'code' in writerError && writerError.code === 'EPIPE')) {
+      throw writerError;
+    }
     if (result.code !== 0) {
       const detail = stderr.trim();
       throw new SparkError(

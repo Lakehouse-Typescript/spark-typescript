@@ -12,8 +12,8 @@ const signal = new AbortController().signal;
 const plan = (rows, ...operations) => ({
   ...createParallelizedPlan([rows]), operations,
 });
-const run = (value, resolveBroadcast, resolveShuffle) =>
-  executeRemotePlan(value, 0, 0, signal, resolveBroadcast, resolveShuffle);
+const run = async (value, resolveBroadcast, resolveShuffle) =>
+  Array.fromAsync(await executeRemotePlan(value, 0, 0, signal, resolveBroadcast, resolveShuffle));
 
 test('remote plans validate selected partitions and compose registered tasks', async () => {
   const source = createParallelizedPlan([[1], [2]]);

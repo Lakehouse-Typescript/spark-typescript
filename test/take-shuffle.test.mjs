@@ -71,8 +71,15 @@ test('take cancels blocked input and releases its task slot', { timeout: 5000 },
   await started.promise;
   controller.abort(new Error('cancel take'));
   await cancelled;
-  assert.equal(await context.parallelize([9], 1).count(), 1n);
+  let startedNext = false;
+  const next = context.parallelize([9], 1).map((value) => {
+    startedNext = true;
+    return value;
+  }).count();
+  await nextTurn();
+  assert.equal(startedNext, false);
   release.resolve();
+  assert.equal(await next, 1n);
   await nextTurn();
   assert.deepEqual(visited, [0, 1]);
 });
