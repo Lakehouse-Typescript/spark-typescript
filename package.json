@@ -80,8 +80,8 @@
   "peerDependencies": {
     "spark-sql": ">=0.2.0",
     "parquet-typescript": ">=0.2.0",
-    "delta-typescript": ">=0.5.0",
-    "lance-typescript": ">=0.3.0"
+    "delta-typescript": ">=0.5.1",
+    "lance-typescript": ">=0.3.1"
   },
   "peerDependenciesMeta": {
     "spark-sql": {
@@ -107,7 +107,7 @@
     "ts-spark-connector": ">=3.5.1",
     "typescript": "5.9.3",
     "parquet-typescript": ">=0.2.0",
-    "delta-typescript": ">=0.5.0",
-    "lance-typescript": ">=0.3.0"
+    "delta-typescript": ">=0.5.1",
+    "lance-typescript": ">=0.3.1"
   }
 }
