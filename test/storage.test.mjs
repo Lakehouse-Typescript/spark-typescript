@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { crc32 } from 'node:zlib';
 
 import {
   checkpointPartitionName, readCheckpointPartition, writeCheckpointPartition,
@@ -86,11 +87,30 @@ test('checkpoint frames round trip across stream chunks and reject damaged data'
   assert.deepEqual(await collect(readCheckpointPartition(directory, 3, 2, signal)), ['replacement']);
 
   const path = join(directory, name);
+  const oneRowFooter = (await readFile(path)).subarray(-16);
+  await writeCheckpointPartition(directory, 3, context, items('first', 'second'));
+  const saved = await readFile(path);
+  const [signatureBytes, headerBytes, footerBytes] = [8, 8, 16];
+  const firstRowBytes = headerBytes + saved.readUInt32BE(signatureBytes);
+  const flipped = Buffer.from(saved);
+  flipped[signatureBytes + headerBytes + 3] ^= 0x10;
+  const invalid = Buffer.from([255]);
+  const invalidHeader = Buffer.alloc(headerBytes);
+  invalidHeader.writeUInt32BE(1, 0);
+  invalidHeader.writeUInt32BE(crc32(invalid), 4);
   for (const [bytes, message] of [
-    [Buffer.from([0, 0, 0, 0]), /empty frame/],
-    [Buffer.from([0, 0, 0, 1, 255]), /invalid value/],
-    [Buffer.from([0, 0]), /incomplete value/],
-    [Buffer.from([0, 0, 0, 3, 1]), /incomplete value/],
+    [Buffer.alloc(0), /is incomplete/],
+    [saved.subarray(0, 4), /is incomplete/],
+    [saved.subarray(0, signatureBytes + 2), /is incomplete/],
+    [saved.subarray(0, saved.length - 1), /is incomplete/],
+    [saved.subarray(0, saved.length - footerBytes), /is incomplete/],
+    [Buffer.from([0, 0, 0, 1, 255, 0, 0, 0, 0]), /not a checkpoint file/],
+    [flipped, /damaged row/],
+    [Buffer.concat([saved.subarray(0, signatureBytes), saved.subarray(signatureBytes + firstRowBytes)]),
+      /missing rows/],
+    [Buffer.concat([saved, Buffer.from([0])]), /data after its end/],
+    [Buffer.concat([saved.subarray(0, signatureBytes), invalidHeader, invalid, oneRowFooter]),
+      /invalid value/],
   ]) {
     await writeFile(path, bytes);
     await assert.rejects(collect(readCheckpointPartition(directory, 3, 2, signal)), message);

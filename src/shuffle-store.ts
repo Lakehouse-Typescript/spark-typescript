@@ -21,11 +21,12 @@ export interface ShuffleBlockSlice {
 
 /** Executor-local storage for shuffle map outputs. */
 export class ShuffleBlockStore {
-  readonly #directory: string;
+  /** @internal */
+  readonly directory: string;
   #closed = false;
 
   private constructor(directory: string) {
-    this.#directory = directory;
+    this.directory = directory;
   }
 
   static async create(baseDirectory?: string): Promise<ShuffleBlockStore> {
@@ -36,6 +37,11 @@ export class ShuffleBlockStore {
     return new ShuffleBlockStore(
       await createOwnedTemporaryDirectory(baseDirectory, 'spark-typescript-worker-'),
     );
+  }
+
+  /** Opens a store that another thread of this process owns. */
+  static attach(directory: string): ShuffleBlockStore {
+    return new ShuffleBlockStore(directory);
   }
 
   async write(address: ShuffleBlockAddress, value: Uint8Array): Promise<void> {
@@ -189,29 +195,34 @@ export class ShuffleBlockStore {
     this.#assertOpen();
     validateIdentifier(contextId, 'contextId');
     validateIdentifier(shuffleId, 'shuffleId');
-    await rm(join(this.#directory, contextId, shuffleId), {
+    await rm(join(this.directory, contextId, shuffleId), {
       recursive: true,
       force: true,
     });
   }
 
+  /** Deletes all blocks that one attempt of a map task has written. */
+  async deleteMapOutput(address: ShuffleBlockAddress): Promise<void> {
+    await rm(dirname(this.#blockPath(address)), { recursive: true, force: true });
+  }
+
   async deleteContext(contextId: string): Promise<void> {
     this.#assertOpen();
     validateIdentifier(contextId, 'contextId');
-    await rm(join(this.#directory, contextId), { recursive: true, force: true });
+    await rm(join(this.directory, contextId), { recursive: true, force: true });
   }
 
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    await rm(this.#directory, { recursive: true, force: true });
+    await rm(this.directory, { recursive: true, force: true });
   }
 
   #blockPath(address: ShuffleBlockAddress): string {
     this.#assertOpen();
     validateAddress(address);
     return join(
-      this.#directory,
+      this.directory,
       address.contextId,
       address.shuffleId,
       String(address.mapPartitionId),

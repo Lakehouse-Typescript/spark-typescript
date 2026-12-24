@@ -1,5 +1,7 @@
 /** Compares supported values by type and, for collections, lexicographically. */
 export function compareValues(left: unknown, right: unknown): number {
+  const direct = compareDirectly(left, right);
+  if (direct !== undefined) return direct;
   const leftAncestors = new Map<object, number>();
   const rightAncestors = new Map<object, number>();
   const compare = (a: unknown, b: unknown): number => {
@@ -91,6 +93,28 @@ export function compareValues(left: unknown, right: unknown): number {
     return aKeys.length - bKeys.length;
   };
   return compare(left, right);
+}
+
+/** Orders numbers, strings and arrays that differ in such an element. */
+function compareDirectly(left: unknown, right: unknown): number | undefined {
+  if (typeof left === 'number' && typeof right === 'number') {
+    if (left < right) return -1;
+    if (left > right) return 1;
+    return left === right && left !== 0 ? 0 : undefined;
+  }
+  if (typeof left === 'string' && typeof right === 'string') return compareText(left, right);
+  if (!Array.isArray(left) || !Array.isArray(right)) return undefined;
+  const length = Math.min(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    const a: unknown = left[index];
+    const b: unknown = right[index];
+    const kind = typeof a;
+    if (kind !== typeof b || (kind !== 'number' && kind !== 'string')) return undefined;
+    const compared = compareDirectly(a, b);
+    if (compared !== 0) return compared;
+  }
+  // Equal prefixes can still differ in length or named properties.
+  return undefined;
 }
 
 function kindOf(value: unknown): string {

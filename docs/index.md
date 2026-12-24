@@ -5,6 +5,10 @@ The [usage guide](guide.md) contains examples for local and remote execution.
 ## Run pipelines
 
 - [Quick start and RDD operations](guide.md#quickstart)
+- [Shared storage](guide.md#shared-storage)
+- [Direct worker reads](guide.md#direct-worker-reads)
+- [Compressed text partitions](guide.md#compressed-text-partitions)
+- [Direct worker writes](guide.md#direct-worker-writes)
 - [Remote workers](guide.md#remote-workers)
 - [SQL and DataFrames](guide.md#sql-and-dataframes)
 - [Server-backed Spark sessions](guide.md#server-backed-spark-sessions)

@@ -4,8 +4,8 @@ import test from 'node:test';
 import { createRemoteFunction, executeRemotePlan } from '../dist/remote.js';
 
 const signal = new AbortController().signal;
-const range = { source: { kind: 'range', start: 0n, step: 1n, baseSize: 1n,
-  extraItems: 0n, outputBigInt: false, numPartitions: 2 }, operations: [] };
+const range = { source: { kind: 'range', start: 0n, step: 1n, length: 2n,
+  outputBigInt: false, numPartitions: 2 }, operations: [] };
 const selected = { source: { kind: 'parallelized', partitions: [[5]], selectedPartitionId: 1 }, operations: [] };
 
 test('nested remote plans select range and materialized partitions', async () => {

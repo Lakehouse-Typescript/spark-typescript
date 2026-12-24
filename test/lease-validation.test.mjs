@@ -30,6 +30,12 @@ test('driver validates shuffle replies and selects a replacement worker', async 
   const result = await run();
   assert.equal(result.endpoint, 'http://127.0.0.1:12346');
   assert.match(endpoint, /12346/);
+  output.measureBytes = true;
+  await run(); // Workers from earlier releases only report block counts.
+  for (const blockBytes of [[-1], [2], [], [0, 0], Array(1)]) {
+    payload = { ok: true, result: [], blockCounts: [0], blockBytes };
+    await assert.rejects(run(), /invalid shuffle byte counts/);
+  }
   payload = { ok: true, result: [0], blockCounts: [-1] };
   await assert.rejects(run(), /invalid shuffle block counts/);
   payload = { ok: true, result: [0], blockCounts: [0, 0] };

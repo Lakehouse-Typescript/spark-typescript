@@ -83,3 +83,53 @@ test('combineByKey reads multiple packed slices for one reducer', async () => {
     await context.stop();
   }
 });
+
+test('growing combiners spill before they exceed the memory limit', async () => {
+  const context = new SparkContext(new SparkConf({
+    master: 'local[1]', defaultParallelism: 1,
+  }).set('spark.memory.limit', '16k'));
+  const originalWriteParts = ShuffleBlockStore.prototype.writeParts;
+  let writeCount = 0;
+  ShuffleBlockStore.prototype.writeParts = async function (...args) {
+    writeCount += 1;
+    return await originalWriteParts.apply(this, args);
+  };
+  try {
+    // Two keys never fill the limit by their number, only by their growth.
+    const pairs = context.range(0, 20_000, 1, 1).mapToPair((value) => [value % 2, value]);
+    const lists = await pairs.combineByKey(
+      (value) => [value],
+      (list, value) => { list.push(value); return list; },
+      (left, right) => [...left, ...right],
+      1,
+    ).collectAsMap();
+    assert.ok(writeCount > 3, `expected several spills, received ${writeCount}`);
+    for (const key of [0, 1]) {
+      assert.deepEqual([...lists.get(key)].sort((left, right) => left - right),
+        Array.from({ length: 10_000 }, (_, index) => 2 * index + key));
+    }
+  } finally {
+    ShuffleBlockStore.prototype.writeParts = originalWriteParts;
+    await context.stop();
+  }
+});
+
+test('combiners that outgrow their merged values stay near the memory limit', async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]').set('spark.memory.limit', '1m'));
+  t.after(() => context.stop());
+  let largest = 0;
+  const text = (value) => (value < 1_024 ? 'x' : 'y'.repeat(50_000));
+  const lengths = await context.range(0, 1_300, 1, 1).keyBy(() => 1).combineByKey(
+    (value) => ({ parts: [text(value)], size: 1 }),
+    (combined, value) => {
+      const part = text(value);
+      combined.parts.push(part);
+      combined.size += part.length;
+      largest = Math.max(largest, combined.size);
+      return combined;
+    },
+    (left, right) => ({ parts: [...left.parts, ...right.parts], size: left.size + right.size }),
+  ).mapValues(({ parts }) => parts.length).collect();
+  assert.deepEqual(lengths, [[1, 1_300]]);
+  assert.ok(largest < 3_000_000, `a combiner reached ${largest} bytes`);
+});

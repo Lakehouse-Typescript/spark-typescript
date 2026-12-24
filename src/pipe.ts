@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
 import { mkdtemp, readdir, rm, stat, symlink } from 'node:fs/promises';
+import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createInterface } from 'node:readline';
 import type { Writable } from 'node:stream';
 import { invalidArgument, SparkError } from './errors.js';
-import type { MaybePromise } from './execution.js';
+import { flatMapRows, rowsOf, RowStream, type MaybePromise } from './rows.js';
+import { formatTextRow, LineSplitter } from './text-lines.js';
 
 export interface PipeOptions<T> {
   readonly env?: Readonly<Record<string, string>>;
@@ -32,6 +33,13 @@ export type PipeTextEncoding =
   | 'utf16le'
   | 'utf-16le';
 
+/**
+ * How long background processes of a finished command may be silent before they
+ * are stopped. The first limit applies when the command left its input unread.
+ */
+const unreadInputGraceMs = 1_000;
+const backgroundGraceMs = 10_000;
+
 const textEncodings = new Set<string>([
   'utf8', 'utf-8', 'ascii', 'latin1', 'binary', 'ucs2', 'ucs-2',
   'utf16le', 'utf-16le',
@@ -49,12 +57,24 @@ export function pipeCommandArguments(
   return argumentsList as [string, ...string[]];
 }
 
-export async function* pipePartition<T>(
+/** Runs a command that reads the rows of a partition and returns the lines it writes. */
+export function pipePartition<T>(
   values: AsyncIterable<T>,
   command: readonly [string, ...string[]],
   options: PipeOptions<T>,
   signal: AbortSignal,
-): AsyncGenerator<string, void, unknown> {
+): RowStream<string> {
+  return new RowStream(flatMapRows(
+    rowsOf(pipeLines(values, command, options, signal)), (lines) => lines, signal,
+  ));
+}
+
+async function* pipeLines<T>(
+  values: AsyncIterable<T>,
+  command: readonly [string, ...string[]],
+  options: PipeOptions<T>,
+  signal: AbortSignal,
+): AsyncGenerator<string[], void, unknown> {
   const bufferSize = options.bufferSize ?? 8192;
   if (!Number.isSafeInteger(bufferSize) || bufferSize < 1) {
     throw invalidArgument('pipe() bufferSize must be a positive safe integer');
@@ -100,7 +120,7 @@ export async function* pipePartition<T>(
     );
   });
   const input = child.stdin;
-  const output = child.stdout;
+  const output = child.stdout as Socket | null;
   const errorOutput = child.stderr;
   if (input === null || output === null || errorOutput === null) {
     child.kill('SIGKILL');
@@ -113,7 +133,6 @@ export async function* pipePartition<T>(
 
   output.setEncoding(encoding);
   errorOutput.setEncoding(encoding);
-  const outputLines = createInterface({ input: output, crlfDelay: Infinity });
   let stderr = '';
   errorOutput.on('data', (chunk: string) => {
     stderr = (stderr + chunk).slice(-8192);
@@ -135,16 +154,17 @@ export async function* pipePartition<T>(
   let writerFinished = false;
   let stopWriter = false;
   let killTimer: NodeJS.Timeout | undefined;
-  const signalProcess = (signalName: NodeJS.Signals): void => {
+  /** Signals the command and its descendants. Returns whether any was found. */
+  const signalProcess = (signalName: NodeJS.Signals | 0): boolean => {
     try {
       if (process.platform !== 'win32' && child.pid !== undefined) {
-        process.kill(-child.pid, signalName);
-      } else if (child.exitCode === null && child.signalCode === null) {
-        child.kill(signalName);
+        return process.kill(-child.pid, signalName);
       }
+      return child.exitCode === null && child.signalCode === null && child.kill(signalName);
     } catch (error) {
       if (error === null || typeof error !== 'object' || !('code' in error) ||
         error.code !== 'ESRCH') throw error;
+      return false;
     }
   };
   const terminate = (): void => {
@@ -154,16 +174,55 @@ export async function* pipePartition<T>(
       killTimer.unref();
     }
   };
-  child.once('exit', () => {
-    // A descendant may still hold the output streams open after the command exits.
+  let exitTimer: NodeJS.Timeout | undefined;
+  const stopDescendants = (): void => {
     if (!writerFinished) {
       stopWriter = true;
       writeController.abort(commandExited);
       void inputIterator?.return?.()?.catch(() => undefined);
     }
     if (process.platform !== 'win32') terminate();
+  };
+  // Background processes of a finished command may still be writing its last
+  // output, but one that never ends must not keep the task waiting.
+  let awaitingOutput = true;
+  let backgroundStopped = false;
+  let finished = false;
+  const watchBackground = (): void => {
+    clearTimeout(exitTimer);
+    exitTimer = setTimeout(() => {
+      if (!awaitingOutput || output.readableLength > 0) {
+        watchBackground();
+        return;
+      }
+      // After a busy period, output that arrived long ago may still be unread.
+      // It is received before the next callback runs.
+      const received = output.bytesRead;
+      setImmediate(() => {
+        if (finished || output.readableEnded) return;
+        if (!awaitingOutput || output.bytesRead !== received) watchBackground();
+        else stopBackground();
+      });
+    }, writerFinished ? backgroundGraceMs : unreadInputGraceMs);
+  };
+  const stopBackground = (): void => {
+    process.emitWarning(`pipe() stopped background processes of ${command[0]} that kept its output open`);
+    backgroundStopped = true;
+    stopDescendants();
+    output.destroy();
+    errorOutput.destroy();
+  };
+  child.once('exit', (code) => {
+    if (code !== 0) stopDescendants();
+    else watchBackground();
   });
-  const abortProcess = (): void => terminate();
+  const abortProcess = (): void => {
+    terminate();
+    // A descendant in another process group survives and keeps the streams open.
+    input.destroy();
+    output.destroy();
+    errorOutput.destroy();
+  };
   signal.addEventListener('abort', abortProcess, { once: true });
   if (signal.aborted) abortProcess();
 
@@ -174,7 +233,7 @@ export async function* pipePartition<T>(
       writeSignal.throwIfAborted();
       if (buffer.length === 0) return;
       if (input.destroyed) {
-        throw inputError ?? new SparkError(
+        throw inputError ??= new SparkError(
           'TASK_FAILED',
           'Piped process closed its input stream',
         );
@@ -203,7 +262,7 @@ export async function* pipePartition<T>(
         const next = await nextWithSignal(inputIterator, writeSignal);
         if (next.done) break;
         if (options.printRDDElement === undefined) {
-          await writeLine(formatPipeValue(next.value));
+          await writeLine(formatTextRow(next.value));
         } else {
           await options.printRDDElement(next.value, writeLine);
         }
@@ -211,10 +270,14 @@ export async function* pipePartition<T>(
       await flush();
       input.end();
     } catch (error) {
-      writerError = error;
       input.destroy();
-      terminate();
       void inputIterator?.return?.()?.catch(() => undefined);
+      // A command may close its input early and still finish its work. The stream
+      // also closes when the command exits, whose exit code is checked below.
+      if (error !== inputError || !(isClosedPipe(error) || child.exitCode !== null)) {
+        writerError = error;
+        terminate();
+      }
     } finally {
       writerFinished = true;
     }
@@ -222,10 +285,20 @@ export async function* pipePartition<T>(
 
   let completed = false;
   try {
-    for await (const line of outputLines) {
+    const lines = new LineSplitter();
+    try {
+      for await (const text of output as AsyncIterable<string>) {
+        signal.throwIfAborted();
+        awaitingOutput = false;
+        yield lines.push(text);
+        awaitingOutput = true;
+        exitTimer?.refresh();
+      }
+    } catch (error) {
       signal.throwIfAborted();
-      yield line;
+      if (!backgroundStopped) throw error;
     }
+    yield lines.finish();
     const result = await closed;
     if (!writerFinished) {
       writeController.abort(new SparkError(
@@ -240,10 +313,7 @@ export async function* pipePartition<T>(
     }
     signal.throwIfAborted();
     if (processError !== undefined) throw processError;
-    if (writerError !== undefined && writerError !== commandExited &&
-      !(writerError instanceof Error && 'code' in writerError && writerError.code === 'EPIPE')) {
-      throw writerError;
-    }
+    if (writerError !== undefined && writerError !== commandExited) throw writerError;
     if (result.code !== 0) {
       const detail = stderr.trim();
       throw new SparkError(
@@ -256,20 +326,32 @@ export async function* pipePartition<T>(
     completed = true;
   } finally {
     signal.removeEventListener('abort', abortProcess);
-    outputLines.close();
     if (!completed) {
       stopWriter = true;
       writeController.abort(new SparkError('TASK_FAILED', 'Pipe output was closed'));
-      input.destroy();
-      terminate();
+      abortProcess();
       void inputIterator?.return?.()?.catch(() => undefined);
       await closed;
     }
-    if (killTimer !== undefined) clearTimeout(killTimer);
+    finished = true;
+    clearTimeout(exitTimer);
+    // Descendants can outlive the command without holding its output open.
+    if (signalProcess(0)) {
+      terminate();
+      // One that ignores the request to stop is killed even if the driver ends.
+      killTimer?.ref();
+    } else {
+      clearTimeout(killTimer);
+    }
     if (workingDirectory !== undefined) {
       await rm(workingDirectory, { recursive: true, force: true });
     }
   }
+}
+
+function isClosedPipe(error: unknown): boolean {
+  return error instanceof Error && 'code' in error &&
+    (error.code === 'EPIPE' || error.code === 'EOF');
 }
 
 async function waitForDrain(
@@ -337,7 +419,10 @@ async function createSeparateWorkingDirectory(): Promise<string> {
       if (entry.name === 'tasks') continue;
       const source = join(sourceDirectory, entry.name);
       const destination = join(workingDirectory, entry.name);
-      const metadata = entry.isSymbolicLink() ? await stat(source) : undefined;
+      // A link without a target is recreated as it is.
+      const metadata = entry.isSymbolicLink()
+        ? await stat(source).catch(() => undefined)
+        : undefined;
       const isDirectory = entry.isDirectory() || metadata?.isDirectory() === true;
       const linkType = isDirectory
         ? process.platform === 'win32' ? 'junction' : 'dir'
@@ -349,9 +434,4 @@ async function createSeparateWorkingDirectory(): Promise<string> {
     await rm(workingDirectory, { recursive: true, force: true });
     throw error;
   }
-}
-
-function formatPipeValue(value: unknown): string {
-  if (value === null || value === undefined) return 'null';
-  return typeof value === 'string' ? value : String(value);
 }

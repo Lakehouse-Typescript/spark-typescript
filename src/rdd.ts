@@ -1,30 +1,51 @@
-import { mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { writeTextRows } from './text-output.js';
+import { publishDirectory } from './file-system.js';
+import { createOwnedTemporaryDirectory } from './temp-directory.js';
+import { randomUUID } from 'node:crypto';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   invalidArgument,
   SparkError,
 } from './errors.js';
 import { readCheckpointPartition, writeCheckpointPartition } from './checkpoint.js';
 import {
+  callbackRows,
   collectAsync,
   EvaluationContext,
-  iterate,
   TaskContext,
-  taskCheckpoint,
   waitWithSignal,
-  type MaybePromise,
-  type SyncOrAsyncIterable,
 } from './execution.js';
+import {
+  arrayRows,
+  concatenatedRows,
+  deferredRows,
+  detachedRows,
+  drainRows,
+  filterRows,
+  flatMapRows,
+  generatedRows,
+  isPromiseLike,
+  mapRows,
+  repeatedRows,
+  rowsOf,
+  RowStream,
+  type MaybePromise,
+  type RowIterator,
+  type SyncOrAsyncIterable,
+} from './rows.js';
 import { pipeCommandArguments, pipePartition } from './pipe.js';
-import { SparkKeyMap } from './key-map.js';
+import { keyStructure, SparkKeyMap } from './key-map.js';
 import { compareValues, sortValues } from './ordering.js';
 import { numericPartitionStats, StatCounter } from './statistics.js';
-import { copyLocalAccumulator, copyShuffleValue } from './shuffle-value.js';
+import { copiedRows, copyCachedRow, copyLocalAccumulator, copyShuffleValue } from './shuffle-value.js';
 import { parseMemoryLimitBytes } from './memory.js';
 import { PartitionCache } from './partition-cache.js';
 import { StorageLevel } from './storage-level.js';
 import { structuralKey } from './structural-key.js';
+import { formatTextRow } from './text-lines.js';
 import { boundedCount, partialResult, type BoundedDouble, type PartialResult } from './partial-result.js';
+import { sliceStart } from './context-config.js';
 import type { PipeOptions } from './pipe.js';
 import type { SparkContext } from './context.js';
 import type { PairRDD } from './pair-rdd.js';
@@ -36,6 +57,7 @@ import {
   getRemoteTaskDescriptor,
   isRemoteTask,
   remoteFunctionCapture,
+  createUnionPlan,
   selectRemotePartition,
 } from './remote.js';
 import type {
@@ -82,6 +104,7 @@ export interface RDDOptions<T> {
   readonly computePartition: PartitionCompute<T>;
   readonly remotePlan?: RemoteRDDPlan | RemoteRDDPlanProvider;
   readonly knownPartitionSize?: (partitionId: number) => bigint;
+  readonly knownRowCount?: bigint;
 }
 
 export interface SaveAsTextFileOptions<T> {
@@ -105,10 +128,11 @@ export class RDD<T> {
   readonly #remotePlan: RemoteRDDPlan | RemoteRDDPlanProvider | undefined;
   readonly #lineageDepth: number;
   readonly #knownPartitionSize: ((partitionId: number) => bigint) | undefined;
+  readonly #knownRowCount: bigint | undefined;
   readonly #cachedPartitions = new Map<number, {
     readonly result: Promise<readonly T[]>;
     readonly signal: AbortSignal;
-    readonly owner: symbol | undefined;
+    rows?: readonly T[];
   }>();
   #checkpointRequested = false;
   #checkpointDirectory: string | undefined;
@@ -138,6 +162,7 @@ export class RDD<T> {
     this.#compute = rddOptions.computePartition;
     this.#remotePlan = rddOptions.remotePlan;
     this.#knownPartitionSize = rddOptions.knownPartitionSize;
+    this.#knownRowCount = rddOptions.knownRowCount;
     this.#lineageDepth = this.#dependencies.reduce(
       (depth, { rdd }) => Math.max(depth, rdd.#lineageDepth + 1), 0,
     );
@@ -175,16 +200,11 @@ export class RDD<T> {
   map<U>(mapper: (value: T) => MaybePromise<U>): RDD<U> {
     const parent = this;
     return this.derive('MapPartitionsRDD', this.numPartitions, [this],
-      async function* (partitionId, evaluation) {
-        let rows = 0;
-        for await (const value of parent.computePartition(partitionId, evaluation)) {
-          const checkpoint = taskCheckpoint(evaluation.signal, rows++);
-          if (checkpoint !== undefined) await checkpoint;
-          yield await mapper(value);
-        }
-      },
+      (partitionId, evaluation) =>
+        new RowStream(mapRows(parent._rows(partitionId, evaluation), mapper)),
       undefined,
       this.withRemoteOperation('map', mapper),
+      this.#knownRowCount,
     );
   }
 
@@ -212,7 +232,7 @@ export class RDD<T> {
         if (batch.length > 0) {
           yield* await context._mapInLocalThreads<T, U>(descriptor, batch, evaluation.signal);
         }
-      });
+      }, undefined, undefined, this.#knownRowCount);
   }
 
   flatMap<U>(
@@ -220,15 +240,9 @@ export class RDD<T> {
   ): RDD<U> {
     const parent = this;
     return this.derive('MapPartitionsRDD', this.numPartitions, [this],
-      async function* (partitionId, evaluation) {
-        let rows = 0;
-        for await (const value of parent.computePartition(partitionId, evaluation)) {
-          const checkpoint = taskCheckpoint(evaluation.signal, rows++);
-          if (checkpoint !== undefined) await checkpoint;
-          const mapped = await mapper(value);
-          yield* iterate(mapped);
-        }
-      },
+      (partitionId, evaluation) => new RowStream(
+        flatMapRows(parent._rows(partitionId, evaluation), mapper, evaluation.signal),
+      ),
       undefined,
       this.withRemoteOperation('flatMap', mapper),
     );
@@ -237,14 +251,8 @@ export class RDD<T> {
   filter(predicate: (value: T) => MaybePromise<boolean>): RDD<T> {
     const parent = this;
     return this.derive('MapPartitionsRDD', this.numPartitions, [this],
-      async function* (partitionId, evaluation) {
-        let rows = 0;
-        for await (const value of parent.computePartition(partitionId, evaluation)) {
-          const checkpoint = taskCheckpoint(evaluation.signal, rows++);
-          if (checkpoint !== undefined) await checkpoint;
-          if (await predicate(value)) yield value;
-        }
-      },
+      (partitionId, evaluation) =>
+        new RowStream(filterRows(parent._rows(partitionId, evaluation), predicate, evaluation.signal)),
       undefined,
       this.withRemoteOperation('filter', predicate),
     );
@@ -256,10 +264,11 @@ export class RDD<T> {
   ): RDD<U> {
     const parent = this;
     return this.derive('MapPartitionsRDD', this.numPartitions, [this],
-      async function* (partitionId, evaluation) {
-        const mapped = await mapper(parent.computePartition(partitionId, evaluation));
-        yield* iterate(mapped);
-      },
+      (partitionId, evaluation) => new RowStream(callbackRows(
+        [parent._rows(partitionId, evaluation)],
+        (values: AsyncIterable<T>) => mapper(values),
+        evaluation.signal,
+      )),
       undefined,
       this.withRemoteOperation('mapPartitions', mapper),
     );
@@ -273,13 +282,11 @@ export class RDD<T> {
   ): RDD<U> {
     const parent = this;
     return this.derive('MapPartitionsRDD', this.numPartitions, [this],
-      async function* (partitionId, evaluation) {
-        const mapped = await mapper(
-          partitionId,
-          parent.computePartition(partitionId, evaluation),
-        );
-        yield* iterate(mapped);
-      },
+      (partitionId, evaluation) => new RowStream(callbackRows(
+        [parent._rows(partitionId, evaluation)],
+        (values: AsyncIterable<T>) => mapper(partitionId, values),
+        evaluation.signal,
+      )),
       undefined,
       this.withRemoteOperation('mapPartitionsWithIndex', mapper),
     );
@@ -368,7 +375,12 @@ export class RDD<T> {
     return this.context._mapToPair(
       INTERNAL_FACTORY_TOKEN,
       this,
-      async (value) => [await keyOf(value), value] as const,
+      (value) => {
+        const key = keyOf(value);
+        return isPromiseLike(key)
+          ? Promise.resolve(key).then((resolved) => [resolved, value] as const)
+          : [key, value] as const;
+      },
       this.withRemoteOperation('keyBy', keyOf),
     );
   }
@@ -389,17 +401,15 @@ export class RDD<T> {
     }
     const parent = this;
     const targetPartitions = Math.min(numPartitions, this.numPartitions);
+    const parentPartitions = (partitionId: number): number[] => {
+      const count = BigInt(parent.numPartitions);
+      const start = Number(sliceStart(count, partitionId, targetPartitions));
+      const end = Number(sliceStart(count, partitionId + 1, targetPartitions));
+      return Array.from({ length: end - start }, (_, index) => start + index);
+    };
     const remotePlan: RemoteRDDPlanProvider | undefined = this.context.isRemote
       ? async (partitionId, evaluation) => {
-          const parentPartitionIds: number[] = [];
-          for (let parentPartitionId = 0;
-            parentPartitionId < parent.numPartitions;
-            parentPartitionId += 1) {
-            const target = Math.floor(
-              parentPartitionId * targetPartitions / parent.numPartitions,
-            );
-            if (target === partitionId) parentPartitionIds.push(parentPartitionId);
-          }
+          const parentPartitionIds = parentPartitions(partitionId);
           const parents = await Promise.all(parentPartitionIds.map(async (parentPartitionId) => {
             const plan = await parent._remotePlanFor(parentPartitionId, evaluation);
             if (plan === undefined) {
@@ -425,20 +435,14 @@ export class RDD<T> {
       'CoalescedRDD',
       targetPartitions,
       [this],
-      async function* (partitionId, evaluation) {
-        for (let parentPartition = 0;
-          parentPartition < parent.numPartitions;
-          parentPartition += 1) {
-          const target = Math.floor(
-            parentPartition * targetPartitions / parent.numPartitions,
-          );
-          if (target === partitionId) {
-            yield* parent.computePartition(parentPartition, evaluation);
-          }
-        }
+      (partitionId, evaluation) => {
+        const selected = parentPartitions(partitionId);
+        return new RowStream(concatenatedRows(selected.length, (index) =>
+          parent._rows(selected[index]!, evaluation)));
       },
       undefined,
       remotePlan,
+      this.#knownRowCount,
     );
   }
 
@@ -460,24 +464,25 @@ export class RDD<T> {
       'ShuffledRDD',
       numPartitions,
       [this],
-      async function* (partitionId, evaluation) {
+      (partitionId, evaluation) => new RowStream(deferredRows(async () => {
         const buckets = await evaluation.getOrCreate(shuffleKey, async () => {
           const output = Array.from({ length: numPartitions }, () => [] as T[]);
           let nextPartition = 0;
           const input = await evaluation.collectPartitions(parent);
           for (const partition of input) {
-            for (const value of partition) {
-              evaluation.signal.throwIfAborted();
+            await drainRows(new RowStream(arrayRows(partition)), evaluation.signal, (value) => {
               output[nextPartition]!.push(value);
-              nextPartition = (nextPartition + 1) % numPartitions;
-            }
+              nextPartition += 1;
+              if (nextPartition === numPartitions) nextPartition = 0;
+            });
           }
           return output;
         });
-        for (const value of buckets[partitionId] ?? []) yield copyShuffleValue(value);
-      },
+        return copiedRows(buckets[partitionId] ?? [], evaluation.signal);
+      })),
       ['shuffle'],
       remotePlan,
+      this.#knownRowCount,
     );
   }
 
@@ -522,30 +527,20 @@ export class RDD<T> {
               'Remote union input has no worker plan',
             );
           }
-          return {
-            source: {
-              kind: 'union',
-              parent: selectRemotePartition(plan, parentPartitionId),
-              parentPartitionId,
-              outputPartitionId: partitionId,
-            },
-            operations: [],
-          };
+          return createUnionPlan(plan, parentPartitionId, partitionId);
         }
       : undefined;
     return this.derive(
       'UnionRDD',
       leftPartitions + other.numPartitions,
       [this, other],
-      async function* (partitionId, evaluation) {
-        if (partitionId < leftPartitions) {
-          yield* left.computePartition(partitionId, evaluation);
-        } else {
-          yield* right.computePartition(partitionId - leftPartitions, evaluation);
-        }
-      },
+      (partitionId, evaluation) => partitionId < leftPartitions
+        ? left.computePartition(partitionId, evaluation)
+        : right.computePartition(partitionId - leftPartitions, evaluation),
       undefined,
       remotePlan,
+      this.#knownRowCount === undefined || other.#knownRowCount === undefined
+        ? undefined : this.#knownRowCount + other.#knownRowCount,
     );
   }
 
@@ -639,20 +634,23 @@ export class RDD<T> {
       'CartesianRDD',
       numPartitions,
       [this, other],
-      async function* (partitionId, evaluation) {
+      (partitionId, evaluation) => new RowStream(deferredRows(async () => {
         const leftPartition = Math.floor(partitionId / right.numPartitions);
         const rightPartition = partitionId % right.numPartitions;
         const rightRows = await evaluation.getOrCreate(
           rightPartitionKeys[rightPartition],
           () => collectAsync(right.computePartition(rightPartition, evaluation), evaluation.signal),
         );
-        for await (const leftValue of left.computePartition(leftPartition, evaluation)) {
-          evaluation.signal.throwIfAborted();
-          for (const rightValue of rightRows) {
-            yield [leftValue, rightValue] as const;
-          }
-        }
-      },
+        return flatMapRows(
+          left._rows(leftPartition, evaluation),
+          (leftValue) => new RowStream(generatedRows(
+            rightRows.length,
+            evaluation.signal,
+            (index) => [leftValue, rightRows[index]!] as const,
+          )),
+          evaluation.signal,
+        );
+      })),
       undefined,
       remotePlan,
     );
@@ -691,13 +689,12 @@ export class RDD<T> {
       'ZippedPartitionsRDD',
       this.numPartitions,
       [this, other],
-      async function* (partitionId, evaluation) {
-        const mapped = await mapper(
-          left.computePartition(partitionId, evaluation),
-          right.computePartition(partitionId, evaluation),
-        );
-        yield* iterate(mapped);
-      },
+      (partitionId, evaluation) => new RowStream(callbackRows(
+        [left._rows(partitionId, evaluation), right._rows(partitionId, evaluation)],
+        (leftValues: AsyncIterable<T>, rightValues: AsyncIterable<U>) =>
+          mapper(leftValues, rightValues),
+        evaluation.signal,
+      )),
       undefined,
       remotePlan,
     );
@@ -706,13 +703,13 @@ export class RDD<T> {
   zipWithIndex(): RDD<readonly [T, bigint]> {
     const parent = this;
     const offsetsKey = Symbol('zipWithIndex-offsets');
-    const countRows = this.context.task(async function* (values: AsyncIterable<T>) {
+    const countPartition = this.context.task(async function* (values: AsyncIterable<T>) {
       let count = 0n;
       for await (const _value of values) count += 1n;
       yield count;
     });
     const remoteCounts = this.context.isRemote
-      ? parent.mapPartitions(countRows)
+      ? parent.mapPartitions(countPartition)
       : undefined;
     const remotePlan: RemoteRDDPlanProvider | undefined = remoteCounts === undefined
       ? undefined
@@ -760,19 +757,15 @@ export class RDD<T> {
       'ZippedWithIndexRDD',
       this.numPartitions,
       [this],
-      async function* (partitionId, evaluation) {
+      (partitionId, evaluation) => new RowStream(deferredRows(async () => {
         const offsets = await evaluation.getOrCreate(offsetsKey, async () => {
           if (parent.numPartitions <= 1) return [0n];
           const result: bigint[] = [];
           let offset = 0n;
-          const counts = await evaluation.runPartitions(parent, async (_partitionId, values) => {
-            let count = 0n;
-            for await (const _value of values) {
-              evaluation.signal.throwIfAborted();
-              count += 1n;
-            }
-            return count;
-          });
+          const counts = await evaluation.runPartitions(
+            parent,
+            (_partitionId, values) => countRows(values, evaluation.signal),
+          );
           for (const count of counts) {
             result.push(offset);
             offset += count;
@@ -780,13 +773,11 @@ export class RDD<T> {
           return result;
         });
         let index = offsets[partitionId] ?? 0n;
-        for await (const value of parent.computePartition(partitionId, evaluation)) {
-          yield [value, index] as const;
-          index += 1n;
-        }
-      },
+        return mapRows(parent._rows(partitionId, evaluation), (value) => [value, index++] as const);
+      })),
       undefined,
       remotePlan,
+      this.#knownRowCount,
     );
   }
 
@@ -814,15 +805,17 @@ export class RDD<T> {
       'ZippedWithUniqueIdRDD',
       this.numPartitions,
       [this],
-      async function* (partitionId, evaluation) {
-        let rowIndex = 0n;
-        for await (const value of parent.computePartition(partitionId, evaluation)) {
-          yield [value, BigInt(partitionId) + rowIndex * BigInt(parent.numPartitions)] as const;
-          rowIndex += 1n;
-        }
+      (partitionId, evaluation) => {
+        const stride = BigInt(parent.numPartitions);
+        let uniqueId = BigInt(partitionId) - stride;
+        return new RowStream(mapRows(parent._rows(partitionId, evaluation), (value) => {
+          uniqueId += stride;
+          return [value, uniqueId] as const;
+        }));
       },
       undefined,
       remotePlan,
+      this.#knownRowCount,
     );
   }
 
@@ -883,15 +876,13 @@ export class RDD<T> {
       'MapPartitionsRDD',
       this.numPartitions,
       [this],
-      async function* (partitionId, evaluation) {
+      (partitionId, evaluation) => {
         const random = seededRandom(seed, partitionId);
-        for await (const value of parent.computePartition(partitionId, evaluation)) {
-          evaluation.signal.throwIfAborted();
-          const copies = withReplacement
-            ? poissonSample(fraction, random)
-            : random() < fraction ? 1 : 0;
-          for (let copy = 0; copy < copies; copy += 1) yield value;
-        }
+        const rows = parent._rows(partitionId, evaluation);
+        return new RowStream(withReplacement
+          ? flatMapRows(rows, (value) => repeatedRows(value, poissonSample(fraction, random)),
+            evaluation.signal)
+          : filterRows(rows, () => random() < fraction, evaluation.signal));
       },
       undefined,
       remotePlan,
@@ -920,6 +911,7 @@ export class RDD<T> {
       return this.#takeSampleRemote(withReplacement, count, seed, options);
     }
 
+    const signal = options.signal ?? new AbortController().signal;
     const random = seededRandom(seed, 0);
     if (withReplacement) {
       const totalCount = await this.count(options);
@@ -935,11 +927,11 @@ export class RDD<T> {
 
       const samples: T[] = [];
       let position = 0n;
-      for await (const value of this.toLocalIterator(options)) {
+      await drainRows(this.toLocalIterator(options), signal, (value) => {
         const copies = selectedPositions.get(position) ?? 0;
         for (let copy = 0; copy < copies; copy += 1) samples.push(value);
         position += 1n;
-      }
+      });
       for (let index = samples.length - 1; index > 0; index -= 1) {
         const target = randomIndex(random, index + 1);
         [samples[index], samples[target]] = [samples[target]!, samples[index]!];
@@ -949,7 +941,7 @@ export class RDD<T> {
 
     const reservoir: T[] = [];
     let seen = 0n;
-    for await (const value of this.toLocalIterator(options)) {
+    await drainRows(this.toLocalIterator(options), signal, (value) => {
       seen += 1n;
       if (reservoir.length < count) {
         reservoir.push(value);
@@ -957,7 +949,7 @@ export class RDD<T> {
         const target = randomBelow(random, seen);
         if (target < BigInt(count)) reservoir[Number(target)] = value;
       }
-    }
+    });
     for (let index = reservoir.length - 1; index > 0; index -= 1) {
       const target = randomIndex(random, index + 1);
       [reservoir[index], reservoir[target]] = [reservoir[target]!, reservoir[index]!];
@@ -1055,13 +1047,12 @@ export class RDD<T> {
         'MapPartitionsRDD',
         this.numPartitions,
         [this],
-        async function* (partitionId, evaluation) {
+        (partitionId, evaluation) => {
           const random = seededRandom(seed, partitionId);
-          for await (const value of parent.computePartition(partitionId, evaluation)) {
-            evaluation.signal.throwIfAborted();
+          return new RowStream(filterRows(parent._rows(partitionId, evaluation), () => {
             const selected = random();
-            if (selected >= lower && selected < upper) yield value;
-          }
+            return selected >= lower && selected < upper;
+          }, evaluation.signal));
         },
         undefined,
         remotePlan,
@@ -1073,9 +1064,9 @@ export class RDD<T> {
     const parent = this;
     const remotePlan = this.withRemoteOperation('glom');
     return this.derive('MapPartitionsRDD', this.numPartitions, [this],
-      async function* (partitionId, evaluation) {
-        yield await collectAsync(parent.computePartition(partitionId, evaluation), evaluation.signal);
-      },
+      (partitionId, evaluation) => new RowStream(deferredRows(async () => arrayRows([
+        await collectAsync(parent.computePartition(partitionId, evaluation), evaluation.signal),
+      ]))),
       undefined,
       remotePlan,
     );
@@ -1129,24 +1120,50 @@ export class RDD<T> {
       undefined,
       options,
     );
-    return partitions.flat();
+    return this._separateFromCache(partitions.flat());
   }
 
-  collectPartitions(
+  async collectPartitions(
     options: { readonly signal?: AbortSignal } = {},
   ): Promise<T[][]> {
-    return this.context.runJob(
+    const partitions = await this.context.runJob(
       this,
       (_task, values) => collectAsync(values, options.signal),
       undefined,
       options,
     );
+    return partitions.map((rows) => this._separateFromCache(rows));
+  }
+
+  /**
+   * Copies the rows of an action if a cache holds the same objects.
+   * @internal
+   */
+  _separateFromCache<U>(rows: U[]): U[] {
+    return this.#readsCache() ? rows.map((row) => copyCachedRow(row)) : rows;
+  }
+
+  #readsCache(): boolean {
+    const visited = new Set<RDD<unknown>>();
+    const pending: RDD<unknown>[] = [this];
+    while (pending.length > 0) {
+      const rdd = pending.pop()!;
+      if (visited.has(rdd)) continue;
+      visited.add(rdd);
+      if (rdd.#shouldCache) return true;
+      // Rows that pass through a shuffle are copies already.
+      for (const { kind, rdd: parent } of rdd.dependencies) {
+        if (kind === 'narrow') pending.push(parent);
+      }
+    }
+    return false;
   }
 
   toLocalIterator(
     options: { readonly signal?: AbortSignal } = {},
   ): AsyncIterable<T> {
-    return this.context.iteratePartitions(this, options);
+    const rows = this.context.iteratePartitions(this, options);
+    return this.#readsCache() ? new RowStream(mapRows(rowsOf(rows), copyCachedRow<T>)) : rows;
   }
 
   async count(options: { readonly signal?: AbortSignal } = {}): Promise<bigint> {
@@ -1171,12 +1188,7 @@ export class RDD<T> {
           this.#hasBeenEvaluated = true;
           return knownSize(task.partitionId);
         }
-        let count = 0n;
-        for await (const _value of values) {
-          options.signal?.throwIfAborted();
-          count += 1n;
-        }
-        return count;
+        return countRows(values, task.signal);
       },
       undefined,
       options,
@@ -1301,15 +1313,19 @@ export class RDD<T> {
         throw invalidArgument('histogram() requires finite values to calculate bucket bounds');
       }
       if (min === max) return [[min, max], [summary.count()]];
+      const span = max - min;
       bounds = Array.from({ length: buckets + 1 }, (_, index) =>
-        index === buckets ? max : min * (1 - index / buckets) + max * (index / buckets));
+        index === buckets ? max
+          : Number.isFinite(span * buckets) ? min + index * span / buckets
+            : min * (1 - index / buckets) + max * (index / buckets));
     } else {
       bounds = [...buckets];
     }
     const generated = typeof buckets === 'number';
-    if (bounds.length < 2 || bounds.some((bound, index) => !Number.isFinite(bound) ||
+    if (bounds.length < 2 || bounds.some((bound, index) =>
+      typeof bound !== 'number' || Number.isNaN(bound) ||
       (index > 0 && (generated ? bound < bounds[index - 1]! : bound <= bounds[index - 1]!)))) {
-      throw invalidArgument('histogram() bounds must be finite and strictly increasing');
+      throw invalidArgument('histogram() bounds must be numbers and strictly increasing');
     }
     const countBuckets = this.context.task(async function* (values: AsyncIterable<number>) {
       const counts = Array<bigint>(bounds.length - 1).fill(0n);
@@ -1361,7 +1377,7 @@ export class RDD<T> {
     for await (const rows of this.context.iteratePartitionBatches(this, options, count)) {
       for (const value of rows) result.push(value);
     }
-    return result;
+    return this._separateFromCache(result);
   }
 
   async isEmpty(options: { readonly signal?: AbortSignal } = {}): Promise<boolean> {
@@ -1426,14 +1442,12 @@ export class RDD<T> {
         'MapPartitionsRDD',
         this.numPartitions,
         [this],
-        async function* (partitionId, evaluation) {
+        (partitionId, evaluation) => new RowStream(deferredRows(async () => {
           const candidates: T[] = [];
-          for await (const value of parent.computePartition(partitionId, evaluation)) {
-            evaluation.signal.throwIfAborted();
-            addOrderedCandidate(candidates, value, count, orderedCompare);
-          }
-          yield* sortValues(candidates, orderedCompare);
-        },
+          await drainRows(parent.computePartition(partitionId, evaluation), evaluation.signal,
+            (value) => addOrderedCandidate(candidates, value, count, orderedCompare));
+          return arrayRows(sortValues(candidates, orderedCompare));
+        })),
         undefined,
         remotePlan,
       );
@@ -1446,12 +1460,10 @@ export class RDD<T> {
     }
     const partials = await this.context.runJob(
       this,
-      async (_task, values) => {
+      async (task, values) => {
         const partitionRows: T[] = [];
-        for await (const value of values) {
-          options.signal?.throwIfAborted();
-          addOrderedCandidate(partitionRows, value, count, orderedCompare);
-        }
+        await drainRows(values, task.signal,
+          (value) => addOrderedCandidate(partitionRows, value, count, orderedCompare));
         return sortValues(partitionRows, orderedCompare);
       },
       undefined,
@@ -1463,7 +1475,7 @@ export class RDD<T> {
         addOrderedCandidate(result, value, count, orderedCompare);
       }
     }
-    return sortValues(result, orderedCompare);
+    return this._separateFromCache(sortValues(result, orderedCompare));
   }
 
   async top(
@@ -1500,12 +1512,14 @@ export class RDD<T> {
     }
     const partialCounts = await this.context.runJob(
       this,
-      async (_task, values) => {
-        const counts = new SparkKeyMap<T, bigint>();
-        for await (const value of values) {
-          options.signal?.throwIfAborted();
-          counts.set(value, (counts.get(value) ?? 0n) + 1n);
-        }
+      async (task, values) => {
+        const counts = new SparkKeyMap<T, number>();
+        await drainRows(values, task.signal, (value) => {
+          const structure = keyStructure(value);
+          const entry = counts.find(value, structure);
+          if (entry === undefined) counts.add(value, 1, structure);
+          else entry.value += 1;
+        });
         return counts;
       },
       undefined,
@@ -1514,10 +1528,10 @@ export class RDD<T> {
     const counts = new SparkKeyMap<T, bigint>();
     for (const partitionCounts of partialCounts) {
       for (const [value, count] of partitionCounts) {
-        counts.set(value, (counts.get(value) ?? 0n) + count);
+        counts.set(value, (counts.get(value) ?? 0n) + BigInt(count));
       }
     }
-    return new Map(counts);
+    return new Map(this._separateFromCache([...counts]));
   }
 
   async reduce(
@@ -1530,18 +1544,7 @@ export class RDD<T> {
     const partials = reducerDescriptor === undefined
       ? await this.context.runJob(
         this,
-        async (_task, values) => {
-          let hasValue = false;
-          let accumulator: T | undefined;
-          for await (const value of values) {
-            options.signal?.throwIfAborted();
-            accumulator = hasValue ? await reducer(accumulator as T, value) : value;
-            hasValue = true;
-          }
-          return hasValue
-            ? { hasValue, value: accumulator as T }
-            : { hasValue };
-        },
+        (task, values) => reducePartition(values, reducer, task.signal),
         undefined,
         options,
       )
@@ -1556,7 +1559,7 @@ export class RDD<T> {
       hasResult = true;
     }
     if (!hasResult) throw new SparkError('EMPTY_RDD', 'Cannot reduce an empty RDD');
-    return result as T;
+    return this._separateFromCache([result as T])[0]!;
   }
 
   async fold(
@@ -1584,14 +1587,7 @@ export class RDD<T> {
     const partials = sequenceDescriptor === undefined
       ? await this.context.runJob(
         this,
-        async (_task, values) => {
-          let accumulator = cloneSeed(zeroValue);
-          for await (const value of values) {
-            options.signal?.throwIfAborted();
-            accumulator = await sequence(accumulator, value);
-          }
-          return accumulator;
-        },
+        (task, values) => foldPartition(values, cloneSeed(zeroValue), sequence, task.signal),
         undefined,
         options,
       )
@@ -1603,7 +1599,7 @@ export class RDD<T> {
       );
     let result = cloneSeed(zeroValue);
     for (const partial of partials) result = await combine(result, partial);
-    return result;
+    return this._separateFromCache([result])[0]!;
   }
 
   async treeAggregate<U>(
@@ -1620,14 +1616,7 @@ export class RDD<T> {
     const partials = sequenceDescriptor === undefined
       ? await this.context.runJob(
         this,
-        async (_task, values) => {
-          let accumulator = cloneSeed(zeroValue);
-          for await (const value of values) {
-            options.signal?.throwIfAborted();
-            accumulator = await sequence(accumulator, value);
-          }
-          return accumulator;
-        },
+        (task, values) => foldPartition(values, cloneSeed(zeroValue), sequence, task.signal),
         undefined,
         options,
       )
@@ -1637,7 +1626,8 @@ export class RDD<T> {
         sequenceDescriptor,
         options,
       );
-    return combineTree([cloneSeed(zeroValue), ...partials], combine, depth);
+    const result = await combineTree([cloneSeed(zeroValue), ...partials], combine, depth);
+    return this._separateFromCache([result])[0]!;
   }
 
   async treeReduce(
@@ -1652,20 +1642,7 @@ export class RDD<T> {
     const partials = reducerDescriptor === undefined
       ? await this.context.runJob(
         this,
-        async (_task, values) => {
-          let hasValue = false;
-          let accumulator: T | undefined;
-          for await (const value of values) {
-            options.signal?.throwIfAborted();
-            accumulator = hasValue
-              ? await reducer(accumulator as T, value)
-              : value;
-            hasValue = true;
-          }
-          return hasValue
-            ? { hasValue, value: accumulator as T }
-            : { hasValue };
-        },
+        (task, values) => reducePartition(values, reducer, task.signal),
         undefined,
         options,
       )
@@ -1677,7 +1654,7 @@ export class RDD<T> {
     if (values.length === 0) {
       throw new SparkError('EMPTY_RDD', 'Cannot reduce an empty RDD');
     }
-    return combineTree(values, reducer, depth);
+    return this._separateFromCache([await combineTree(values, reducer, depth)])[0]!;
   }
 
   async foreach(
@@ -1705,12 +1682,7 @@ export class RDD<T> {
     }
     await this.context.runJob(
       this,
-      async (_task, values) => {
-        for await (const value of values) {
-          options.signal?.throwIfAborted();
-          await action(value);
-        }
-      },
+      (task, values) => drainRows(values, task.signal, action),
       undefined,
       options,
     );
@@ -1750,64 +1722,53 @@ export class RDD<T> {
   ): Promise<void> {
     if (path.trim().length === 0) throw invalidArgument('Output path must not be empty');
     this.context._assertActive();
-    const target = resolve(path);
+    const location = this.context._location(path);
+    if (typeof location === 'string') return this.#saveText(resolve(location), options);
+    const signal = this.context._outputSignal(options.signal);
+    signal.throwIfAborted();
+    if (this.context._usesWorkerWrites(location.root)) {
+      const input = options.stringify ? this.map(options.stringify) : this;
+      return this.context._writeWorkerOutput(input, location, signal, false);
+    }
+    const stage = await createOwnedTemporaryDirectory(this.context.conf.get('spark.local.dir'), 'spark-output-');
+    try {
+      const directory = join(stage, 'output');
+      await this.#saveText(directory, options);
+      await publishDirectory(location, directory, signal);
+    } finally { await removeDirectory(stage); }
+  }
+
+  async #saveText(target: string, options: SaveAsTextFileOptions<T>): Promise<void> {
     await mkdir(dirname(target), { recursive: true });
     await mkdir(target);
     try {
-      await this.context.runJob(
+      // Tasks write to a separate directory. Only the results of this job are moved
+      // into place, so an attempt that is still running cannot change the output.
+      const temporary = join(target, '_temporary');
+      await mkdir(temporary);
+      const files = await this.context.runJob(
         this,
         async (taskContext, values) => {
-          const width = Math.max(5, String(this.numPartitions - 1).length);
-          const fileName = `part-${String(taskContext.partitionId).padStart(width, '0')}`;
-          const outputPath = join(target, fileName);
-          const temporaryPath = join(
-            target,
-            `.${fileName}.attempt-${taskContext.attemptNumber}.tmp`,
+          const file = join(
+            temporary, `${taskContext.partitionId}-${taskContext.attemptNumber}-${randomUUID()}`,
           );
-          let output: Awaited<ReturnType<typeof open>> | undefined;
-          try {
-            output = await open(temporaryPath, 'wx');
-            let lines: string[] = [];
-            let bufferedBytes = 0;
-            let rows = 0;
-            const flush = async (): Promise<void> => {
-              if (lines.length === 0) return;
-              await output!.writeFile(lines.join(''), {
-                encoding: 'utf8',
-                signal: taskContext.signal,
-              });
-              lines = [];
-              bufferedBytes = 0;
-            };
-            for await (const value of values) {
-              if ((rows++ & 255) === 0) taskContext.signal.throwIfAborted();
-              const line = options.stringify
-                ? options.stringify(value)
-                : formatTextValue(value);
-              const text = `${line}\n`;
-              lines.push(text);
-              bufferedBytes += Buffer.byteLength(text);
-              if (bufferedBytes >= 64 * 1024) await flush();
-            }
-            await flush();
-            await output.close();
-            output = undefined;
-            await rm(outputPath, { force: true });
-            await rename(temporaryPath, outputPath);
-          } finally {
-            try {
-              await output?.close();
-            } finally {
-              await rm(temporaryPath, { force: true });
-            }
-          }
+          await writeTextRows(file, values, options.stringify ?? formatTextRow, taskContext.signal);
+          return file;
         },
         undefined,
         options,
       );
+      const width = Math.max(5, String(this.numPartitions - 1).length);
+      for (const [partitionId, file] of files.entries()) {
+        options.signal?.throwIfAborted();
+        await rename(file, join(target, `part-${String(partitionId).padStart(width, '0')}`));
+      }
+      await removeDirectory(temporary);
       await writeFile(join(target, '_SUCCESS'), '', { flag: 'wx' });
     } catch (error) {
-      await rm(target, { recursive: true, force: true });
+      await removeDirectory(target).catch((cleanupError: unknown) => {
+        process.emitWarning(`Could not remove the failed output ${target}: ${String(cleanupError)}`);
+      });
       throw error;
     }
   }
@@ -1835,12 +1796,49 @@ export class RDD<T> {
     return lines.join('\n');
   }
 
+  /** @internal Read existing driver data without evaluating lineage during join selection. */
+  _residentPartitions(token: symbol): readonly (readonly T[])[] | undefined {
+    if (!isInternalFactoryToken(token) || this.#checkpointRequested ||
+        this.#checkpointDirectory !== undefined || this.#diskCache) return;
+    if (this.#shouldCache) {
+      if (this.#cachedPartitions.size !== this.numPartitions) return;
+      const partitions: (readonly T[])[] = [];
+      for (let id = 0; id < this.numPartitions; id++) {
+        const rows = this.#cachedPartitions.get(id)?.rows;
+        if (!rows) return;
+        partitions.push(rows);
+      }
+      return partitions;
+    }
+    const plan = this.#remotePlan;
+    if (!plan || typeof plan === 'function' ||
+        plan.operations.length || plan.source.kind !== 'parallelized' ||
+        plan.source.selectedPartitionId !== undefined || this.#dependencies.length) return;
+    return plan.source.partitions as readonly (readonly T[])[];
+  }
+
+  /** @internal Exact cardinality when the source can provide it without a job. */
+  _knownRowCount(token: symbol): number | undefined {
+    if (!isInternalFactoryToken(token) || this.#knownRowCount === undefined ||
+        this.#knownRowCount > BigInt(Number.MAX_SAFE_INTEGER)) return;
+    return Number(this.#knownRowCount);
+  }
+
+  /** @internal */
+  _markResidentRead(token: symbol): void {
+    if (isInternalFactoryToken(token)) this.#hasBeenEvaluated = true;
+  }
+
   /** @internal */
   async _remotePlanFor(
     partitionId: number,
     evaluation: EvaluationContext,
     useMaterializedData = true,
   ): Promise<RemoteRDDPlan | undefined> {
+    if (this.#checkpointDirectory !== undefined && (!useMaterializedData || !this.#shouldCache)) {
+      const plan = this.context._workerCheckpointPlan(this.#checkpointDirectory, partitionId, this.numPartitions);
+      if (plan) return plan;
+    }
     if (useMaterializedData && this.context.isRemote &&
       (this.#shouldCache || this.#checkpointDirectory !== undefined)) {
       const [rows] = await evaluation.collectPartitions(this, [partitionId]);
@@ -1861,80 +1859,83 @@ export class RDD<T> {
   }
 
   /** @internal */
-  async *computePartition(
-    partitionId: number,
-    evaluation: EvaluationContext,
-  ): AsyncGenerator<T, void, unknown> {
+  computePartition(partitionId: number, evaluation: EvaluationContext): RowStream<T> {
     if (!Number.isSafeInteger(partitionId) ||
       partitionId < 0 || partitionId >= this.numPartitions) {
-      throw invalidArgument(`Partition ${partitionId} is outside RDD ${this.id}`);
+      return failedStream(invalidArgument(`Partition ${partitionId} is outside RDD ${this.id}`));
     }
-    evaluation.signal.throwIfAborted();
+    if (evaluation.signal.aborted) return failedStream(evaluation.signal.reason);
     this.#hasBeenEvaluated = true;
-    const rdd = this;
-    const sparkContext = this.context;
-    const remoteCompute: PartitionCompute<T> = async function* (index, context) {
-      const plan = await rdd._remotePlanFor(index, context, false);
-      if (plan === undefined) {
-        throw new SparkError('UNSUPPORTED_OPERATION', 'Remote task source is unavailable');
-      }
-      const taskContext = TaskContext.getOptional();
-      const rows = await sparkContext._runRemotePartition<T>(
-        INTERNAL_FACTORY_TOKEN,
-        plan,
-        {
-          jobId: context.jobId,
-          stageId: taskContext?.stageId ?? 0,
-          partitionId: index,
-          attemptNumber: taskContext?.attemptNumber ?? 0,
-          signal: context.signal,
-        },
-      );
-      yield* rows;
-    };
-    const partitionCompute: PartitionCompute<T> = this.#checkpointDirectory !== undefined
-      ? (index: number, context: EvaluationContext) =>
-        readCheckpointPartition<T>(
-          this.#checkpointDirectory!,
-          this.numPartitions,
-          index,
-          context.signal,
-        )
+    return new RowStream(this.#shouldCache
+      ? deferredRows(() => this.#cachedRows(partitionId, evaluation))
+      : this.#computedRows(partitionId, evaluation));
+  }
+
+  /** @internal */
+  _rows(partitionId: number, evaluation: EvaluationContext): RowIterator<T> {
+    return this.computePartition(partitionId, evaluation).detach();
+  }
+
+  #computedRows(partitionId: number, evaluation: EvaluationContext): RowIterator<T> {
+    const checkpointDirectory = this.#checkpointDirectory;
+    const compute = (): RowIterator<T> => rowsOf(checkpointDirectory !== undefined &&
+      !this.context._workerCheckpointPlan(checkpointDirectory, partitionId, this.numPartitions)
+      ? readCheckpointPartition<T>(
+        this.context._location(checkpointDirectory),
+        this.numPartitions,
+        partitionId,
+        evaluation.signal,
+      )
       : this.#remotePlan !== undefined && this.context.isRemote
-        ? remoteCompute
-        : this.#compute;
-    const compute: PartitionCompute<T> = this.#lineageDepth > 0 && this.#lineageDepth % 64 === 0
-      ? (index, context) => breakLineageStack(partitionCompute(index, context))
-      : partitionCompute;
-    if (!this.#shouldCache) {
-      yield* compute(partitionId, evaluation);
-      return;
+        ? new RowStream(deferredRows(() => this.#remoteRows(partitionId, evaluation)))
+        : this.#compute(partitionId, evaluation));
+    return this.#lineageDepth > 0 && this.#lineageDepth % 256 === 0
+      ? detachedRows(compute)
+      : compute();
+  }
+
+  async #remoteRows(partitionId: number, evaluation: EvaluationContext): Promise<RowIterator<T>> {
+    const plan = await this._remotePlanFor(partitionId, evaluation, false);
+    if (plan === undefined) {
+      throw new SparkError('UNSUPPORTED_OPERATION', 'Remote task source is unavailable');
     }
+    const taskContext = TaskContext.getOptional();
+    return arrayRows(await this.context._runRemotePartition<T>(
+      INTERNAL_FACTORY_TOKEN,
+      plan,
+      {
+        jobId: evaluation.jobId,
+        stageId: taskContext?.stageId ?? 0,
+        partitionId,
+        attemptNumber: taskContext?.attemptNumber ?? 0,
+        signal: evaluation.signal,
+      },
+    ));
+  }
+
+  async #cachedRows(partitionId: number, evaluation: EvaluationContext): Promise<RowIterator<T>> {
+    const compute = (): RowStream<T> => new RowStream(this.#computedRows(partitionId, evaluation));
     if (this.#diskCache !== undefined) {
-      yield* await this.#diskCache.get(partitionId, evaluation, () => compute(partitionId, evaluation));
-      return;
+      return arrayRows(
+        await this.#diskCache.get(partitionId, evaluation, compute), evaluation.signal,
+      );
     }
 
     for (;;) {
       evaluation.signal.throwIfAborted();
-      if (!this.#shouldCache) {
-        yield* compute(partitionId, evaluation);
-        return;
-      }
+      if (!this.#shouldCache) return this.#computedRows(partitionId, evaluation);
       let cached = this.#cachedPartitions.get(partitionId);
       if (cached === undefined) {
-        const result = waitWithSignal(
-          collectAsync(compute(partitionId, evaluation), evaluation.signal),
+        const result = evaluation.runInOwnSlot(() => waitWithSignal(
+          collectAsync(compute(), evaluation.signal),
           evaluation.signal,
-        );
-        cached = {
-          result,
-          signal: evaluation.signal,
-          owner: evaluation.currentTaskOwner(),
-        };
+        ));
+        cached = { result, signal: evaluation.signal };
         this.#cachedPartitions.set(partitionId, cached);
         const entry = cached;
-        void result.catch(() => {
+        void result.then((rows) => {
+          if (this.#cachedPartitions.get(partitionId) === entry) entry.rows = rows;
+        }, () => {
           if (this.#cachedPartitions.get(partitionId) === entry) {
             this.#cachedPartitions.delete(partitionId);
           }
@@ -1943,7 +1944,7 @@ export class RDD<T> {
       let rows: readonly T[];
       try {
         const pending = waitWithSignal(cached.result, evaluation.signal);
-        rows = await evaluation.waitFor(pending, cached.owner);
+        rows = await evaluation.waitFor(pending);
       } catch (error) {
         evaluation.signal.throwIfAborted();
         if (cached.signal === evaluation.signal) throw error;
@@ -1953,8 +1954,7 @@ export class RDD<T> {
         continue;
       }
       evaluation.signal.throwIfAborted();
-      yield* rows;
-      return;
+      return arrayRows(rows, evaluation.signal);
     }
   }
 
@@ -2039,6 +2039,7 @@ export class RDD<T> {
     computePartition: PartitionCompute<U>,
     kinds?: readonly DependencyKind[],
     remotePlan?: RemoteRDDPlan | RemoteRDDPlanProvider,
+    knownRowCount?: bigint,
   ): RDD<U> {
     const resolvedRemotePlan = this.context.isRemote && remotePlan === undefined
       ? createCoordinatorPlanProvider(numPartitions, computePartition)
@@ -2054,6 +2055,7 @@ export class RDD<T> {
       })),
       computePartition,
       ...(resolvedRemotePlan === undefined ? {} : { remotePlan: resolvedRemotePlan }),
+      ...(knownRowCount === undefined ? {} : { knownRowCount }),
     });
   }
 
@@ -2214,26 +2216,55 @@ function createRemotePairInputPlanProvider(
   };
 }
 
-async function* breakLineageStack<T>(values: AsyncIterable<T>): AsyncGenerator<T, void, unknown> {
-  const iterator = values[Symbol.asyncIterator]();
-  let finished = false;
-  try {
-    for (;;) {
-      // Bound synchronous iterator delegation in long chains of transformations.
-      await Promise.resolve();
-      const next = await iterator.next();
-      if (next.done) {
-        finished = true;
-        return;
-      }
-      yield next.value;
+function failedStream<T>(error: unknown): RowStream<T> {
+  return new RowStream<T>({ next() { throw error; } });
+}
+
+async function countRows(values: AsyncIterable<unknown>, signal: AbortSignal): Promise<bigint> {
+  let count = 0;
+  await drainRows(values, signal, () => { count += 1; });
+  return BigInt(count);
+}
+
+async function reducePartition<T>(
+  values: AsyncIterable<T>,
+  reducer: (left: T, right: T) => MaybePromise<T>,
+  signal: AbortSignal,
+): Promise<PartitionReduction<T>> {
+  let hasValue = false;
+  let accumulator: T | undefined;
+  await drainRows(values, signal, (value) => {
+    if (!hasValue) {
+      hasValue = true;
+      accumulator = value;
+      return undefined;
     }
-  } finally {
-    if (!finished) {
-      await Promise.resolve();
-      await iterator.return?.();
+    const reduced = reducer(accumulator as T, value);
+    if (isPromiseLike(reduced)) {
+      return Promise.resolve(reduced).then((result) => { accumulator = result; });
     }
-  }
+    accumulator = reduced;
+    return undefined;
+  });
+  return hasValue ? { hasValue, value: accumulator as T } : { hasValue };
+}
+
+async function foldPartition<T, U>(
+  values: AsyncIterable<T>,
+  initial: U,
+  sequence: (accumulator: U, value: T) => MaybePromise<U>,
+  signal: AbortSignal,
+): Promise<U> {
+  let accumulator = initial;
+  await drainRows(values, signal, (value) => {
+    const next = sequence(accumulator, value);
+    if (isPromiseLike(next)) {
+      return Promise.resolve(next).then((result) => { accumulator = result; });
+    }
+    accumulator = next;
+    return undefined;
+  });
+  return accumulator;
 }
 
 function cloneSeed<T>(seed: T): T {
@@ -2276,10 +2307,17 @@ function addOrderedCandidate<T>(
   }
 }
 
-function formatTextValue(value: unknown): string {
-  if (value === null || value === undefined) return 'null';
-  if (typeof value === 'string') return value;
-  return String(value);
+/** Removes a directory to which cancelled tasks may still be writing. */
+async function removeDirectory(path: string): Promise<void> {
+  const discarded = join(dirname(path), `.${basename(path)}.${randomUUID()}.discarded`);
+  try {
+    // Tasks cannot add files under the old name once the directory has moved.
+    await rename(path, discarded);
+  } catch {
+    await rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    return;
+  }
+  await rm(discarded, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
 
 function validatePartitionCount(count: number): void {

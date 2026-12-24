@@ -1,5 +1,5 @@
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { invalidArgument } from './errors.js';
 
@@ -17,7 +17,8 @@ export async function createOwnedTemporaryDirectory(
   await removeAbandonedDirectories(base, prefix);
   const directory = await mkdtemp(join(base, prefix));
   try {
-    await writeFile(join(directory, '.owner.json'), JSON.stringify({ version: 1, pid: process.pid }), {
+    const owner = { version: 2, pid: process.pid, system: await processSystem() };
+    await writeFile(join(directory, '.owner.json'), JSON.stringify(owner), {
       flag: 'wx', mode: 0o600,
     });
     return directory;
@@ -25,6 +26,12 @@ export async function createOwnedTemporaryDirectory(
     await rm(directory, { recursive: true, force: true });
     throw error;
   }
+}
+
+/** Names the system in which this process ID is valid. Containers have their own IDs. */
+async function processSystem(): Promise<string> {
+  const namespace = await readlink('/proc/self/ns/pid').catch(() => '');
+  return `${hostname()} ${namespace}`.trim();
 }
 
 async function removeAbandonedDirectories(base: string, prefix: string): Promise<void> {
@@ -38,8 +45,13 @@ async function removeAbandonedDirectories(base: string, prefix: string): Promise
         (process.getuid !== undefined && metadata.uid !== process.getuid())) continue;
       const marker = join(directory, '.owner.json');
       if (!(await lstat(marker)).isFile()) continue;
-      const owner = JSON.parse(await readFile(marker, 'utf8')) as { version?: unknown; pid?: unknown };
-      if (owner.version !== 1 || typeof owner.pid !== 'number' ||
+      const owner = JSON.parse(await readFile(marker, 'utf8')) as {
+        version?: unknown; pid?: unknown; system?: unknown;
+      };
+      // Version 1 markers do not name the system.
+      const isLocal = owner.version === 1 ||
+        (owner.version === 2 && owner.system === await processSystem());
+      if (!isLocal || typeof owner.pid !== 'number' ||
         !Number.isSafeInteger(owner.pid) || owner.pid < 1) continue;
       try {
         process.kill(owner.pid, 0);

@@ -147,3 +147,20 @@ test('show formats large results without exceeding argument limits', async () =>
     await spark.stop();
   }
 });
+
+test('DataFrames expose row and column streams and forward registered batches', async t => {
+  const spark = new SparkSession();
+  t.after(() => spark.stop());
+  spark.registerTable('items', memorySource(
+    [{ name: 'id', type: 'integer' }], [[1], [2], [3]],
+  ));
+  const frame = spark.sql('SELECT id FROM items');
+  assert.deepEqual(await Array.fromAsync(frame.toLocalIterator()), [[1], [2], [3]]);
+  const pages = await Array.fromAsync(frame.toColumnBatches({ batchSize: 2, copy: true }));
+  assert.deepEqual(pages.map(page => page.rowCount), [2, 1]);
+  assert.deepEqual(pages.map(page => page.vectors[0].get(0)), [1, 3]);
+  await spark.registerDataFrameAsTable(frame, 'other');
+  assert.deepEqual(await spark.sql('SELECT id FROM other').collect(), [[1], [2], [3]]);
+  const signal = AbortSignal.abort(new Error('cancelled'));
+  await assert.rejects(frame.toColumnBatches({ signal }).next(), /cancelled/);
+});

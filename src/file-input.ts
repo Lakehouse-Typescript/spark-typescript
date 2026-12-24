@@ -1,9 +1,36 @@
+import { decodedRange } from './seekable-zstd.js';
 import { createReadStream } from 'node:fs';
 import { glob, open, readdir, realpath, stat } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
-import { basename, isAbsolute, join, resolve, sep } from 'node:path';
-import { createInterface } from 'node:readline';
-import { invalidArgument } from './errors.js';
+import { basename, extname, isAbsolute, join, resolve, sep } from 'node:path';
+import { pipeline, Readable } from 'node:stream';
+import type { Transform } from 'node:stream';
+import { createGunzip, createInflate, createZstdDecompress } from 'node:zlib';
+import { invalidArgument, SparkError } from './errors.js';
+import { flatMapRows, rowsOf, RowStream } from './rows.js';
+import { LineSplitter } from './text-lines.js';
+import { splitZstdFrames } from './zstd-frames.js';
+
+const decompressors: Readonly<Record<string, () => Transform>> = {
+  '.gz': createGunzip,
+  '.deflate': createInflate,
+  '.zst': createZstdDecompress,
+};
+const unsupportedCompression = new Set(['.bz2', '.lz4', '.snappy']);
+
+/** Returns the decompressor for a file, or `undefined` for uncompressed text. */
+function decompressorFor(path: string): (() => Transform) | undefined {
+  const extension = extname(path).toLowerCase();
+  if (unsupportedCompression.has(extension)) {
+    throw new SparkError('UNSUPPORTED_OPERATION',
+      `Cannot read ${path}. Compressed text must use .gz, .deflate or .zst`);
+  }
+  return decompressors[extension];
+}
+
+function isZstd(path: string): boolean {
+  return extname(path).toLowerCase() === '.zst';
+}
 
 export function validateInputPath(path: string): void {
   if (path.trim().length === 0) throw invalidArgument('Input path must not be empty');
@@ -50,20 +77,13 @@ export async function listInputFiles(paths: InputPaths): Promise<string[]> {
       continue;
     }
     const matches: string[] = [];
-    for await (const match of glob(pattern, {
-      exclude: (entry) => {
-        const name = basename(entry);
-        return name.startsWith('.') || name.startsWith('_');
-      },
-    })) matches.push(resolve(match));
+    for await (const match of globVisible(pattern)) matches.push(match);
     if (matches.length === 0) {
       await stat(pattern);
       continue;
     }
     const expanded = new Set<string>();
     for (const match of matches.sort()) {
-      const name = basename(match);
-      if (name.startsWith('.') || name.startsWith('_')) continue;
       const target = await stat(match);
       if (!target.isFile() && !target.isDirectory()) continue;
       for (const file of await listSingleInput(match, target)) expanded.add(file);
@@ -71,6 +91,32 @@ export async function listInputFiles(paths: InputPaths): Promise<string[]> {
     for (const file of [...expanded].sort()) files.push(file);
   }
   return files;
+}
+
+/**
+ * Finds the paths of a pattern. Wildcards skip hidden names, but a name that
+ * the pattern spells out is wanted. After "**" or a group in braces, which can
+ * cover several levels, such a name may occur at any depth.
+ */
+async function* globVisible(pattern: string): AsyncGenerator<string, void, unknown> {
+  const parts = pattern.split(sep);
+  const variable = parts.findIndex((part) => part.includes('**') || part.includes('{'));
+  const fixed = variable < 0 ? parts : parts.slice(0, variable);
+  const later = new Set(parts.slice(fixed.length).flatMap((part) => part.split(/[{},]/u)));
+  const spelledOut = new Set([...fixed, ...later]);
+  // Node.js passes only the name of some entries, so this just skips directories early.
+  const exclude = (path: string): boolean =>
+    isHidden(basename(path)) && !spelledOut.has(basename(path));
+  for await (const match of glob(pattern, { exclude })) {
+    const path = resolve(match);
+    const visible = path.split(sep).every((name, depth) => !isHidden(name) ||
+      (depth < fixed.length ? fixed[depth] === name : later.has(name)));
+    if (visible) yield path;
+  }
+}
+
+function isHidden(name: string): boolean {
+  return name.startsWith('.') || name.startsWith('_');
 }
 
 async function inputStat(path: string): Promise<Stats | undefined> {
@@ -98,7 +144,7 @@ async function listSingleInput(path: string, metadata: Stats): Promise<string[]>
     const entries = await readdir(directory, { withFileTypes: true });
     entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
     for (const entry of entries) {
-      if (entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
+      if (isHidden(entry.name)) continue;
       const child = join(directory, entry.name);
       const target = entry.isSymbolicLink() ? await stat(child) : entry;
       if (target.isDirectory()) await visit(child, nextAncestors);
@@ -115,18 +161,16 @@ export interface TextFileSplit {
   readonly end: number;
 }
 
-interface FileRange {
-  readonly path: string;
-  readonly start: number;
-  readonly end: number;
+interface FileRange extends TextFileSplit {
+  readonly compressed: boolean;
 }
 
 export async function buildTextFilePartitions(
-  source: InputPaths,
+  source: InputPaths | string[],
   numPartitions: number,
   signal: AbortSignal,
 ): Promise<TextFileSplit[][]> {
-  const paths = await listInputFiles(source);
+  const paths = Array.isArray(source) ? source : await listInputFiles(source);
   const files: FileRange[] = [];
   let totalBytes = 0;
   for (const path of paths) {
@@ -135,7 +179,10 @@ export async function buildTextFilePartitions(
     if (!Number.isSafeInteger(size) || !Number.isSafeInteger(totalBytes + size)) {
       throw invalidArgument('textFile() input is larger than the local runtime can partition');
     }
-    files.push({ path, start: totalBytes, end: totalBytes + size });
+    files.push({
+      path, start: totalBytes, end: totalBytes + size,
+      compressed: decompressorFor(path) !== undefined,
+    });
     totalBytes += size;
   }
 
@@ -151,7 +198,8 @@ export async function buildTextFilePartitions(
     const file = files.find(({ start, end }) => start <= target && target < end);
     const boundary = file === undefined || target === file.start
       ? target
-      : file.start + await nextLineBoundary(
+      // Reading cannot start in the middle of a compressed file.
+      : file.compressed ? file.end : file.start + await nextLineBoundary(
         file.path,
         target - file.start,
         file.end - file.start,
@@ -231,24 +279,141 @@ async function readByte(
   return bytesRead === 0 ? undefined : byte[0];
 }
 
-export async function* readTextSplit(
+/** Reads the lines of one split. */
+export function readTextSplit(split: TextFileSplit, signal: AbortSignal): RowStream<string> {
+  return new RowStream(flatMapRows(rowsOf(readLines(split, signal)), (lines) => lines, signal));
+}
+
+async function* readLines(
   split: TextFileSplit,
   signal: AbortSignal,
+): AsyncGenerator<string[], void, unknown> {
+  const lines = new LineSplitter();
+  let atFileStart = split.start === 0;
+  for await (const text of readText(split.path, signal, split)) {
+    yield lines.push(atFileStart && text.startsWith('\uFEFF') ? text.slice(1) : text);
+    atFileStart = false;
+  }
+  yield lines.finish();
+}
+
+/** Reads a whole file as text. */
+export async function readTextFile(path: string, signal: AbortSignal): Promise<string> {
+  const chunks: string[] = [];
+  for await (const text of readText(path, signal)) chunks.push(text);
+  return chunks.join('');
+}
+
+export type WorkerFileReader = (uri: string, range?: readonly [number, number]) => AsyncIterable<Uint8Array>;
+
+export async function* readWorkerFiles(
+  uris: readonly string[], format: 'lines' | 'whole' | 'binary' | 'decoded',
+  read: WorkerFileReader, signal: AbortSignal, range?: import('./file-system.js').FileRange,
+): AsyncGenerator<unknown> {
+  for (const uri of uris) {
+    signal.throwIfAborted();
+    if (format === 'binary') {
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of read(uri)) chunks.push(chunk);
+      yield [uri, Buffer.concat(chunks)];
+      continue;
+    }
+    const decoder = range?.frame ? undefined : decompressorFor(uri)?.();
+    const file = Readable.from(range ? splitBytes(uri, range, read, signal) : read(uri), { objectMode: false, signal });
+    const text = decodeText(uri, signal, file, decoder);
+    if (format === 'decoded') {
+      yield* text;
+    } else if (format === 'whole') {
+      const chunks: string[] = [];
+      for await (const chunk of text) chunks.push(chunk);
+      yield [uri, chunks.join('')];
+    } else {
+      const lines = new LineSplitter();
+      let first = !range || range.start === 0;
+      for await (const chunk of text) {
+        yield* lines.push(first && chunk.startsWith('\uFEFF') ? chunk.slice(1) : chunk);
+        first = false;
+      }
+      yield* lines.finish();
+    }
+  }
+}
+
+async function* readText(
+  path: string,
+  signal: AbortSignal,
+  range?: { readonly start: number; readonly end: number },
 ): AsyncGenerator<string, void, unknown> {
   signal.throwIfAborted();
-  const stream = createReadStream(split.path, {
-    start: split.start,
-    end: split.end - 1,
-    signal,
-  });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  const decompressor = decompressorFor(path)?.();
+  const file = createReadStream(path, decompressor !== undefined || range === undefined
+    ? { signal }
+    : { start: range.start, end: range.end - 1, signal });
+  yield* decodeText(path, signal, file, decompressor);
+}
+
+async function* decodeText(path: string, signal: AbortSignal, file: Readable, decompressor?: Transform) {
+  const input: Readable = decompressor ?? file;
+  // Errors reach the reader through the last stream.
+  if (decompressor !== undefined) {
+    if (isZstd(path)) pipeline(file, splitZstdFrames, decompressor, () => undefined);
+    else pipeline(file, decompressor, () => undefined);
+  }
+  input.setEncoding('utf8');
   try {
-    for await (const line of lines) {
+    for await (const text of input as AsyncIterable<string>) {
       signal.throwIfAborted();
-      yield line;
+      yield text;
     }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof Error && 'code' in error && /^(Z_|ZSTD_)/u.test(String(error.code))) {
+      throw new SparkError('TASK_FAILED', `Cannot decompress ${path}: ${error.message}`, { cause: error });
+    }
+    throw error;
   } finally {
-    lines.close();
-    stream.destroy();
+    file.destroy();
+    input.destroy();
+  }
+}
+
+// A split owns each line whose first byte falls in [start, end). Scan raw
+// delimiters before decoding, so a split can begin inside a UTF-8 sequence.
+async function* splitBytes(
+  uri: string, range: import('./file-system.js').FileRange,
+  read: WorkerFileReader, signal: AbortSignal,
+): AsyncGenerator<Uint8Array> {
+  const { start, end, size, frame } = range;
+  let position = Math.max(0, start - 1);
+  let previous = -1;
+  let owned = start === 0;
+  while (position < size) {
+    // Read a small overlap for ordinary lines, then extend only long records.
+    const limit = frame ? size : Math.min(size, position < end
+      ? end + Math.min(4096, end - start)
+      : position + 256 * 1024);
+    const chunks = frame ? decodedRange(uri, range, frame, read, signal) : read(uri, [position, limit]);
+    for await (const chunk of chunks) {
+      signal.throwIfAborted();
+      if (chunk.length > limit - position) throw new Error('Oversized storage range');
+      let begin = owned ? 0 : -1;
+      for (let i = 0; i < chunk.length; i++, position++) {
+        const byte = chunk[i]!;
+        if (!owned && position >= start) {
+          if (position >= end) return;
+          if (previous === 10 || (previous === 13 && byte !== 10)) {
+            owned = true;
+            begin = i;
+          }
+        }
+        previous = byte;
+        if (owned && position + 1 >= end && (byte === 10 || byte === 13)) {
+          yield chunk.subarray(begin, i + 1);
+          return;
+        }
+      }
+      if (begin >= 0) yield chunk.subarray(begin);
+    }
+    if (position !== limit) throw new Error('Truncated storage range');
   }
 }

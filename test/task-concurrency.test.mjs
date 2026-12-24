@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay, setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
 
-import { SparkConf, SparkContext, TaskContext } from '../dist/index.js';
+import { SparkConf, SparkContext, StorageLevel, TaskContext } from '../dist/index.js';
 
 test('nested shuffle stages share the context task limit', { timeout: 5000 }, async (t) => {
   const context = new SparkContext(new SparkConf().setMaster('local[2]'));
@@ -119,4 +119,28 @@ test('cancelling a nested shuffle releases its task slots', { timeout: 5000 }, a
   await cancelled;
   release.resolve();
   assert.equal(await context.range(0, 3, 1, 3).count(), 3n);
+});
+
+test('tasks can wait for shared work that each other started', { timeout: 10_000 }, async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[2]'));
+  t.after(() => context.stop());
+  const slowly = (rows) => rows.mapPartitions(async (values) => { await delay(20); return values; });
+  const both = (left, right) => left.zipPartitions(right, async function* (first, second) {
+    const [ones, twos] = await Promise.all([Array.fromAsync(first), Array.fromAsync(second)]);
+    yield ones.length + twos.length;
+  });
+  const shuffled = () => context.parallelize([1, 2, 3, 4], 2)
+    .mapToPair(async (value) => { await delay(10); return [value % 2, value]; })
+    .reduceByKey((left, right) => left + right, 1);
+  const variants = {
+    shuffles: (rows) => rows,
+    'memory caches': (rows) => rows.map((row) => row).cache(),
+    'disk caches': (rows) => rows.map((row) => row).persist(StorageLevel.DISK_ONLY),
+  };
+  for (const [name, prepare] of Object.entries(variants)) {
+    // Each task starts one input and then needs the one that the other started.
+    const [first, second] = [prepare(shuffled()), prepare(shuffled())];
+    const rows = both(first, slowly(second)).union(both(second, slowly(first)));
+    assert.deepEqual(await rows.collect(), [4, 4], name);
+  }
 });

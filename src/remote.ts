@@ -1,21 +1,35 @@
+import { Readable } from 'node:stream';
+import { decodeCheckpointPartition } from './checkpoint.js';
+import { readWorkerFiles, type WorkerFileReader } from './file-input.js';
 import { invalidArgument, SparkError } from './errors.js';
 import { randomUUID } from 'node:crypto';
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { compileFunction, createContext, type Context } from 'node:vm';
 import { deserialize, serialize } from 'node:v8';
-import { SparkKeyMap } from './key-map.js';
+import { keyStructure, SparkKeyMap } from './key-map.js';
 import { compareValues as compareDefaultKeys, sortValues } from './ordering.js';
+import { sliceStart } from './context-config.js';
 import { pipePartition } from './pipe.js';
 import type { PipeOptions, PipeTextEncoding } from './pipe.js';
-import {
-  collectAsync,
-  isPromiseLike,
-  iterate,
-  TaskContext,
-  taskCheckpoint,
-  type SyncOrAsyncIterable,
-} from './execution.js';
+import { callbackRows, collectAsync, TaskContext } from './execution.js';
 import type { EvaluationContext } from './execution.js';
+import {
+  arrayRows,
+  concatenatedRows,
+  deferredRows,
+  drainRows,
+  emptyRows,
+  filterRows,
+  flatMapRows,
+  generatedRows,
+  isPromiseLike,
+  mapRows,
+  rangeRows,
+  repeatedRows,
+  RowStream,
+  rowsOf,
+  type MaybePromise,
+  type RowIterator,
+  type SyncOrAsyncIterable,
+} from './rows.js';
 import { poissonSample, seededRandom } from './sampling.js';
 import type {
   ShuffleBlockAddress,
@@ -54,6 +68,8 @@ export type RemoteOperationKind =
 export interface RemoteFunctionDescriptor {
   readonly source: string;
   readonly captures: Readonly<Record<string, unknown>>;
+  /** Whether a broadcast or accumulator is captured, possibly inside another value. */
+  readonly shared?: boolean;
 }
 
 export interface RemoteFunctionCapture {
@@ -85,12 +101,16 @@ export interface RemoteShuffleMapOutput {
 }
 
 export interface RemoteShuffleRDDSource {
+  /** Select a single stored block when streaming a one-reducer shuffle. */
+  readonly readChunk?: number;
   readonly kind: 'shuffle';
   readonly contextId: string;
   readonly shuffleId: string;
   readonly reducePartitionId: number;
   readonly numPartitions: number;
   readonly mapOutputs: readonly RemoteShuffleMapOutput[];
+  /** How long a worker that holds blocks may stay silent before it counts as lost. */
+  readonly fetchTimeoutMs?: number;
 }
 
 export interface RemoteCoGroupRDDSource {
@@ -144,6 +164,7 @@ export interface RemoteZipPartitionsRDDSource {
 }
 
 export interface RemoteShuffleOutputDescriptor {
+  readonly measureBytes?: boolean;
   readonly contextId: string;
   readonly shuffleId: string;
   readonly numPartitions: number;
@@ -178,7 +199,17 @@ export type RemoteShuffleResolver = (
 ) => AsyncIterable<unknown> | readonly unknown[] |
   Promise<AsyncIterable<unknown> | readonly unknown[]>;
 
+export type ConnectorPartition = import('./iceberg-catalog.js').IcebergPartition
+  | import('./delta-partition.js').DeltaPartition
+  | import('./lance-partition.js').LancePartition
+  | import('./kafka-partition.js').KafkaPartition;
+
 export type RemoteRDDSource =
+  | ConnectorPartition
+  | { readonly kind: 'files'; readonly format: 'parquet'; readonly uris: readonly [string];
+      readonly outputPartitionId: number; readonly size: number; readonly columns: readonly string[] }
+  | { readonly kind: 'files'; readonly range?: import('./file-system.js').FileRange; readonly outputPartitionId: number;
+      readonly format: 'lines' | 'whole' | 'binary' | 'checkpoint' | 'decoded'; readonly uris: readonly string[] }
   | {
       readonly kind: 'parallelized';
       readonly partitions: readonly (readonly unknown[])[];
@@ -188,8 +219,7 @@ export type RemoteRDDSource =
       readonly kind: 'range';
       readonly start: bigint;
       readonly step: bigint;
-      readonly baseSize: bigint;
-      readonly extraItems: bigint;
+      readonly length: bigint;
       readonly outputBigInt: boolean;
       readonly numPartitions: number;
     }
@@ -229,6 +259,7 @@ export type RemoteSampleByKeyExactSelection = readonly [
 ];
 
 export interface RemoteRDDPlan {
+  readonly output?: { readonly uri: string; readonly checkpoint: boolean };
   readonly source: RemoteRDDSource;
   readonly operations: readonly RemoteRDDOperation[];
 }
@@ -239,20 +270,6 @@ export type RemoteRDDPlanProvider = (
 ) => Promise<RemoteRDDPlan>;
 
 const taskFunctions = new WeakMap<Function, RemoteFunctionDescriptor>();
-const remoteScope = new AsyncLocalStorage<Context>();
-
-/** Gives each task its own JavaScript globals. Tasks still require a trusted worker. */
-export function withRemoteTaskScope<T>(operation: () => T): T {
-  const scope = createContext({
-    console, Buffer, URL, URLSearchParams, TextEncoder, TextDecoder,
-    AbortController, AbortSignal, Headers, Request, Response,
-    fetch: globalThis.fetch, structuredClone, performance,
-    setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate,
-    queueMicrotask, process,
-  });
-  scope.global = scope;
-  return remoteScope.run(scope, operation);
-}
 
 /** @internal */
 export function isRemoteTask(fn: Function): boolean {
@@ -266,9 +283,14 @@ export function getRemoteTaskDescriptor(
   return taskFunctions.get(fn);
 }
 
+/** Replaces a broadcast or accumulator with a value that can be sent to a worker. */
+export type SharedValueEncoder =
+  (value: unknown) => RemoteAccumulatorCapture | RemoteBroadcastCapture | undefined;
+
 export function defineRemoteTask<F>(
   fn: F,
   captures: Readonly<Record<string, unknown>> = {},
+  encodeShared?: SharedValueEncoder,
 ): F {
   if (typeof fn !== 'function') {
     throw invalidArgument('task() requires a function');
@@ -283,17 +305,88 @@ export function defineRemoteTask<F>(
   }
   const source = Function.prototype.toString.call(fn);
   let copiedCaptures: Readonly<Record<string, unknown>>;
+  const shared = encodeShared !== undefined &&
+    containsValue(captures, (value) => encodeShared(value) !== undefined);
   try {
-    copiedCaptures = deserialize(serialize(captures)) as Readonly<Record<string, unknown>>;
+    copiedCaptures = deserialize(serialize(shared
+      ? mapValues(captures, encodeShared!)
+      : captures)) as Readonly<Record<string, unknown>>;
   } catch (error) {
     throw invalidArgument(
       `task() captures must be serializable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  const descriptor = { source, captures: copiedCaptures };
+  const descriptor = { source, captures: copiedCaptures, ...(shared ? { shared } : {}) };
   createRemoteFunction(descriptor);
-  taskFunctions.set(fn, descriptor);
-  return fn;
+  if (!taskFunctions.has(fn)) {
+    taskFunctions.set(fn, descriptor);
+    return fn;
+  }
+  // The function already belongs to a task that may capture other values.
+  const task = function (this: unknown, ...args: unknown[]): unknown {
+    return Reflect.apply(fn, this, args);
+  };
+  taskFunctions.set(task, descriptor);
+  return task as F;
+}
+
+/** Searches captured values, including those nested in objects and collections. */
+function containsValue(root: unknown, matches: (value: unknown) => boolean): boolean {
+  const seen = new Set<object>();
+  const pending = [root];
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (value === null || typeof value !== 'object' || seen.has(value)) continue;
+    if (matches(value)) return true;
+    seen.add(value);
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) continue;
+    if (value instanceof Map || value instanceof Set) {
+      for (const item of value as Iterable<unknown>) pending.push(item);
+    }
+    for (const { value: property } of Object.values(Object.getOwnPropertyDescriptors(value))) {
+      if (property !== null && typeof property === 'object') pending.push(property);
+    }
+  }
+  return false;
+}
+
+/** Copies captured objects and collections, replacing the values that `replace` handles. */
+function mapValues(root: unknown, replace: (value: unknown) => unknown): unknown {
+  const copies = new Map<object, unknown>();
+  const visit = (value: unknown): unknown => {
+    if (value === null || typeof value !== 'object') return value;
+    if (copies.has(value)) return copies.get(value);
+    const replacement = replace(value);
+    if (replacement !== undefined) {
+      copies.set(value, replacement);
+      return replacement;
+    }
+    if (value instanceof Map) {
+      const copy = new Map<unknown, unknown>();
+      copies.set(value, copy);
+      for (const [key, item] of value) copy.set(visit(key), visit(item));
+      return copy;
+    }
+    if (value instanceof Set) {
+      const copy = new Set<unknown>();
+      copies.set(value, copy);
+      for (const item of value) copy.add(visit(item));
+      return copy;
+    }
+    if (Object.prototype.toString.call(value) !== '[object Object]' && !Array.isArray(value)) {
+      return value;
+    }
+    const copy: object = Array.isArray(value) ? new Array(value.length) : {};
+    copies.set(value, copy);
+    for (const key of Object.keys(value)) {
+      Object.defineProperty(copy, key, {
+        value: visit((value as Record<string, unknown>)[key]),
+        configurable: true, enumerable: true, writable: true,
+      });
+    }
+    return copy;
+  };
+  return visit(root);
 }
 
 /** @internal */
@@ -313,6 +406,29 @@ export function createParallelizedPlan(
 /** @internal */
 export function createRangePlan(source: RemoteRDDSource & { readonly kind: 'range' }): RemoteRDDPlan {
   return { source, operations: [] };
+}
+
+/** Reads one partition of a plan as a partition of a union. */
+export function createUnionPlan(
+  plan: RemoteRDDPlan,
+  parentPartitionId: number,
+  outputPartitionId: number,
+): RemoteRDDPlan {
+  const { source, operations } = plan;
+  // A union of unions reads the innermost partition directly, so that a long
+  // chain does not nest one plan per step.
+  if (source.kind === 'union' && operations.length === 0) {
+    return { source: { ...source, outputPartitionId }, operations: [] };
+  }
+  return {
+    source: {
+      kind: 'union',
+      parent: selectRemotePartition(plan, parentPartitionId),
+      parentPartitionId,
+      outputPartitionId,
+    },
+    operations: [],
+  };
 }
 
 /** @internal */
@@ -396,7 +512,7 @@ export function selectRemotePartition(
     }
     return plan;
   }
-  if (plan.source.kind === 'union' || plan.source.kind === 'coalesce') {
+  if (plan.source.kind === 'delta' || plan.source.kind === 'lance' || plan.source.kind === 'kafka' || plan.source.kind === 'iceberg' || plan.source.kind === 'files' || plan.source.kind === 'union' || plan.source.kind === 'coalesce') {
     if (plan.source.outputPartitionId !== partitionId) {
       throw invalidArgument('Remote partition-combining plan was built for a different partition');
     }
@@ -428,6 +544,13 @@ export function selectRemotePartition(
   };
 }
 
+/** Where tasks keep sort runs that do not fit in memory. */
+export interface RemoteSpillSpace {
+  readonly store: ShuffleBlockStore;
+  /** Leftover runs are removed together with this context. */
+  readonly contextId: string;
+}
+
 export async function executeRemotePlan(
   plan: RemoteRDDPlan,
   sourcePartitionId: number,
@@ -435,17 +558,54 @@ export async function executeRemotePlan(
   signal: AbortSignal,
   resolveBroadcast?: RemoteBroadcastResolver,
   resolveShuffle?: RemoteShuffleResolver,
-  spillStore?: ShuffleBlockStore,
+  spill?: RemoteSpillSpace,
+  readFile?: WorkerFileReader,
+  readConnector?: (source: ConnectorPartition) => AsyncIterable<unknown>,
 ): Promise<AsyncIterable<unknown>> {
-  let values: AsyncIterable<unknown>;
-  if (plan.source.kind === 'parallelized') {
+  const executeParent = (
+    parent: RemoteRDDPlan,
+    parentPartitionId: number,
+  ): Promise<AsyncIterable<unknown>> => executeRemotePlan(
+    parent,
+    parent.source.kind === 'parallelized' ? 0 : parentPartitionId,
+    parentPartitionId,
+    signal,
+    resolveBroadcast,
+    resolveShuffle,
+    spill,
+    readFile,
+    readConnector,
+  );
+  const collectParents = async (
+    source: Extract<RemoteRDDSource, { readonly kind: 'cartesian' | 'zip' | 'zipPartitions' }>,
+  ): Promise<readonly [unknown[], unknown[]]> => {
+    const leftRows = await executeParent(source.left, source.leftPartitionId);
+    const rightRows = await executeParent(source.right, source.rightPartitionId);
+    return [await collectAsync(leftRows, signal), await collectAsync(rightRows, signal)];
+  };
+
+  let rows: RowIterator<unknown>;
+  if (plan.source.kind === 'delta' || plan.source.kind === 'lance' || plan.source.kind === 'kafka' || plan.source.kind === 'iceberg') {
+    if (!readConnector) throw invalidArgument('Worker connector reader is unavailable');
+    rows = rowsOf(readConnector(plan.source));
+  } else if (plan.source.kind === 'files') {
+    if (!readFile) throw invalidArgument('Worker file reader is unavailable');
+    const { uris, format } = plan.source;
+    rows = format === 'parquet'
+      ? rowsOf((await import('./parquet-worker.js')).parquetWorkerRows(
+          uris[0], plan.source.size, plan.source.columns, readFile, signal))
+      : format === 'checkpoint'
+      ? rowsOf(decodeCheckpointPartition(partitionId, signal, () =>
+          Readable.from(readFile(uris[0]!), { objectMode: false, signal })))
+      : rowsOf(readWorkerFiles(uris, format, readFile, signal, plan.source.range));
+  } else if (plan.source.kind === 'parallelized') {
     const partition = plan.source.partitions[sourcePartitionId];
     if (partition === undefined) {
       throw invalidArgument(`Remote source partition ${sourcePartitionId} is outside the source RDD`);
     }
-    values = yieldValues(partition, signal);
+    rows = arrayRows(partition, signal);
   } else if (plan.source.kind === 'range') {
-    values = rangeValues(plan.source, partitionId, signal);
+    rows = remoteRangeRows(plan.source, partitionId, signal);
   } else if (plan.source.kind === 'cogroup') {
     if (resolveShuffle === undefined) {
       throw invalidArgument('Remote cogroup shuffle is unavailable on this worker');
@@ -458,510 +618,339 @@ export async function executeRemotePlan(
       collectAsync(leftInput, signal),
       collectAsync(rightInput, signal),
     ]);
-    const groups = new SparkKeyMap<
-      unknown,
-      { readonly left: unknown[]; readonly right: unknown[] }
-    >();
-    for (const row of leftRows) {
-      signal.throwIfAborted();
-      if (!Array.isArray(row) || row.length !== 2) {
-        throw invalidArgument('Remote cogroup input must contain key-value pairs');
-      }
-      const [key, value] = row;
-      const group = groups.get(key);
-      if (group === undefined) groups.set(key, { left: [value], right: [] });
-      else group.left.push(value);
-    }
-    for (const row of rightRows) {
-      signal.throwIfAborted();
-      if (!Array.isArray(row) || row.length !== 2) {
-        throw invalidArgument('Remote cogroup input must contain key-value pairs');
-      }
-      const [key, value] = row;
-      const group = groups.get(key);
-      if (group === undefined) groups.set(key, { left: [], right: [value] });
-      else group.right.push(value);
-    }
-    values = yieldValues(
-      [...groups].map(([key, group]) => [key, [group.left, group.right]] as const),
-      signal,
-    );
+    const groups = new SparkKeyMap<unknown, readonly [unknown[], unknown[]]>();
+    const addRows = (input: unknown[], side: 0 | 1): Promise<void> =>
+      drainRows(new RowStream(arrayRows(input)), signal, (row) => {
+        const [key, value] = remotePair(row, 'cogroup');
+        const structure = keyStructure(key);
+        const group = groups.find(key, structure) ?? groups.add(key, [[], []], structure);
+        group.value[side].push(value);
+      });
+    await addRows(leftRows, 0);
+    await addRows(rightRows, 1);
+    const { records } = groups;
+    rows = generatedRows(records.length, signal, (index) => {
+      const { key, value } = records[index]!;
+      return [key, value] as const;
+    });
   } else if (plan.source.kind === 'union') {
-    const rows = await executeRemotePlan(
-      plan.source.parent,
-      plan.source.parent.source.kind === 'parallelized' ? 0 : plan.source.parentPartitionId,
-      plan.source.parentPartitionId,
-      signal,
-      resolveBroadcast,
-      resolveShuffle,
-      spillStore,
-    );
-    values = rows;
+    rows = rowsOf(await executeParent(plan.source.parent, plan.source.parentPartitionId));
   } else if (plan.source.kind === 'coalesce') {
-    const source = plan.source;
-    values = (async function* () {
-      for (let index = 0; index < source.parents.length; index += 1) {
-        signal.throwIfAborted();
-        const parent = source.parents[index]!;
-        const parentPartitionId = source.parentPartitionIds[index]!;
-        const rows = await executeRemotePlan(
-          parent,
-          parent.source.kind === 'parallelized' ? 0 : parentPartitionId,
-          parentPartitionId,
-          signal,
-          resolveBroadcast,
-          resolveShuffle,
-          spillStore,
-        );
-        yield* rows;
-      }
-    })();
+    const { parents, parentPartitionIds } = plan.source;
+    rows = concatenatedRows(parents.length, (index) => deferredRows(async () => {
+      signal.throwIfAborted();
+      return rowsOf(await executeParent(parents[index]!, parentPartitionIds[index]!));
+    }));
   } else if (plan.source.kind === 'cartesian') {
-    const leftRows = await executeRemotePlan(
-      plan.source.left,
-      plan.source.left.source.kind === 'parallelized' ? 0 : plan.source.leftPartitionId,
-      plan.source.leftPartitionId,
-      signal,
-      resolveBroadcast,
-      resolveShuffle,
-      spillStore,
-    );
-    const rightRows = await executeRemotePlan(
-      plan.source.right,
-      plan.source.right.source.kind === 'parallelized' ? 0 : plan.source.rightPartitionId,
-      plan.source.rightPartitionId,
-      signal,
-      resolveBroadcast,
-      resolveShuffle,
-      spillStore,
-    );
-    const leftValues = await collectAsync(leftRows, signal);
-    const rightValues = await collectAsync(rightRows, signal);
-    values = (async function* () {
-      for (const left of leftValues) {
-        for (const right of rightValues) {
-          signal.throwIfAborted();
-          yield [left, right] as const;
-        }
-      }
-    })();
-  } else if (plan.source.kind === 'zip' || plan.source.kind === 'zipPartitions') {
-    const leftRows = await executeRemotePlan(
-      plan.source.left,
-      plan.source.left.source.kind === 'parallelized' ? 0 : plan.source.leftPartitionId,
-      plan.source.leftPartitionId,
-      signal,
-      resolveBroadcast,
-      resolveShuffle,
-      spillStore,
-    );
-    const rightRows = await executeRemotePlan(
-      plan.source.right,
-      plan.source.right.source.kind === 'parallelized' ? 0 : plan.source.rightPartitionId,
-      plan.source.rightPartitionId,
-      signal,
-      resolveBroadcast,
-      resolveShuffle,
-      spillStore,
-    );
-    const leftValues = await collectAsync(leftRows, signal);
-    const rightValues = await collectAsync(rightRows, signal);
-    if (plan.source.kind === 'zip') {
-      if (leftValues.length !== rightValues.length) {
-        throw invalidArgument('zip() partition has unequal row counts');
-      }
-      values = yieldValues(
-        leftValues.map((left, index) => [left, rightValues[index]] as const),
-        signal,
-      );
-    } else {
-      const mapper = createRemoteFunction(plan.source.mapper, resolveBroadcast);
-      values = (async function* () {
-        const mapped = await mapper(
-          yieldValues(leftValues, signal),
-          yieldValues(rightValues, signal),
-        ) as SyncOrAsyncIterable<unknown>;
-        yield* iterate(mapped);
-      })();
+    const [leftValues, rightValues] = await collectParents(plan.source);
+    const width = rightValues.length;
+    rows = generatedRows(leftValues.length * width, signal, (index) =>
+      [leftValues[Math.floor(index / width)], rightValues[index % width]] as const);
+  } else if (plan.source.kind === 'zip') {
+    const [leftValues, rightValues] = await collectParents(plan.source);
+    if (leftValues.length !== rightValues.length) {
+      throw invalidArgument('zip() partition has unequal row counts');
     }
+    rows = generatedRows(leftValues.length, signal, (index) =>
+      [leftValues[index], rightValues[index]] as const);
+  } else if (plan.source.kind === 'zipPartitions') {
+    const [leftValues, rightValues] = await collectParents(plan.source);
+    const mapper = createRemoteFunction(plan.source.mapper, resolveBroadcast);
+    rows = callbackRows([arrayRows(leftValues), arrayRows(rightValues)],
+      mapper as PartitionCallback, signal);
   } else {
     if (resolveShuffle === undefined) {
       throw invalidArgument('Remote shuffle source is unavailable on this worker');
     }
-    values = await resolveShuffleValues(resolveShuffle, plan.source, signal);
+    rows = rowsOf(await resolveShuffleValues(resolveShuffle, plan.source, signal));
   }
 
-  let processedRows = 0;
   for (const operation of plan.operations) {
     signal.throwIfAborted();
-    const mapper = operation.fn === undefined
-      ? undefined
-      : createRemoteFunction(operation.fn, resolveBroadcast);
-    const parent = values;
-    switch (operation.kind) {
-      case 'map':
-      case 'mapToPair':
-        values = (async function* () {
-          for await (const value of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            yield await mapper!(value);
-          }
-        })();
-        break;
-      case 'keyBy':
-        values = (async function* () {
-          for await (const value of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            yield [await mapper!(value), value] as const;
-          }
-        })();
-        break;
-      case 'filter':
-        values = (async function* () {
-          for await (const value of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            if (await mapper!(value)) yield value;
-          }
-        })();
-        break;
-      case 'sample':
-        values = (async function* () {
-          const random = seededRandom(operation.seed!, partitionId);
-          for await (const value of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            const copies = operation.withReplacement
-              ? poissonSample(operation.fraction!, random)
-              : random() < operation.fraction! ? 1 : 0;
-            for (let copy = 0; copy < copies; copy += 1) yield value;
-          }
-        })();
-        break;
-      case 'sampleByKey':
-        values = (async function* () {
-          const rates = new SparkKeyMap<unknown, number>();
-          for (const [key, fraction] of operation.fractions!) rates.set(key, fraction);
-          const random = seededRandom(operation.seed!, partitionId);
-          for await (const pair of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            if (!Array.isArray(pair) || pair.length !== 2) {
-              throw invalidArgument('Remote sampleByKey input must contain key-value pairs');
-            }
-            const fraction = rates.get(pair[0]) ?? 0;
-            const copies = operation.withReplacement
-              ? poissonSample(fraction, random)
-              : random() < fraction ? 1 : 0;
-            for (let copy = 0; copy < copies; copy += 1) yield pair;
-          }
-        })();
-        break;
-      case 'sampleByKeyExactCounts':
-        values = (async function* () {
-          const counts = new SparkKeyMap<unknown, bigint>();
-          for await (const row of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            if (!Array.isArray(row) || row.length !== 2) {
-              throw invalidArgument('Remote exact sample input must contain key-value pairs');
-            }
-            const key = row[0];
-            counts.set(key, (counts.get(key) ?? 0n) + 1n);
-          }
-          yield [...counts];
-        })();
-        break;
-      case 'sampleByKeyExact':
-        values = (async function* () {
-          const selectedByKey = new SparkKeyMap<unknown, {
-            readonly stratum: number;
-            readonly drawsByIndex: Map<bigint, number[]>;
-          }>();
-          for (const [key, stratum, localIndex, drawIndex] of operation.selections ?? []) {
-            let selection = selectedByKey.get(key);
-            if (selection === undefined) {
-              selection = { stratum, drawsByIndex: new Map() };
-              selectedByKey.set(key, selection);
-            }
-            const draws = selection.drawsByIndex.get(localIndex);
-            if (draws === undefined) {
-              selection.drawsByIndex.set(localIndex, [drawIndex]);
-            } else {
-              draws.push(drawIndex);
-            }
-          }
+    rows = remoteOperationRows(
+      operation, rows, partitionId, signal, resolveBroadcast, spill,
+    );
+  }
+  return new RowStream(rows);
+}
 
-          const positions = new SparkKeyMap<unknown, bigint>();
-          const selected: {
-            readonly stratum: number;
-            readonly drawIndex: number;
-            readonly pair: readonly [unknown, unknown];
-          }[] = [];
-          for await (const row of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            if (!Array.isArray(row) || row.length !== 2) {
-              throw invalidArgument('Remote exact sample input must contain key-value pairs');
-            }
-            const key = row[0];
-            const selection = selectedByKey.get(key);
-            if (selection === undefined) continue;
-            const index = positions.get(key) ?? 0n;
-            positions.set(key, index + 1n);
-            for (const drawIndex of selection.drawsByIndex.get(index) ?? []) {
-              selected.push({
-                stratum: selection.stratum,
-                drawIndex,
-                pair: row as unknown as readonly [unknown, unknown],
-              });
-            }
-          }
-          selected.sort((left, right) =>
-            left.stratum - right.stratum || left.drawIndex - right.drawIndex,
-          );
-          for (const entry of selected) yield entry.pair;
-        })();
-        break;
-      case 'randomSplit':
-        values = (async function* () {
-          const random = seededRandom(operation.seed!, partitionId);
-          for await (const value of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            const selected = random();
-            if (selected >= operation.lowerBound! &&
-              selected < operation.upperBound!) yield value;
-          }
-        })();
-        break;
-      case 'filterByKey':
-        values = (async function* () {
-          const keys = new SparkKeyMap<unknown, true>().set(operation.key, true);
-          for await (const pair of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            if (!Array.isArray(pair) || pair.length !== 2) {
-              throw invalidArgument('Remote key filter input must contain key-value pairs');
-            }
-            if (keys.has(pair[0])) yield pair;
-          }
-        })();
-        break;
-      case 'flatMap':
-        values = (async function* () {
-          for await (const value of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            yield* iterate(await mapper!(value) as SyncOrAsyncIterable<unknown>);
-          }
-        })();
-        break;
-      case 'mapPartitions':
-        values = (async function* () {
-          const mapped = await mapper!(parent);
-          yield* iterate(mapped as SyncOrAsyncIterable<unknown>);
-        })();
-        break;
-      case 'mapPartitionsWithIndex':
-        values = (async function* () {
-          const mapped = await mapper!(partitionId, parent);
-          yield* iterate(mapped as SyncOrAsyncIterable<unknown>);
-        })();
-        break;
-      case 'pipe': {
-        const pipe = operation.pipe!;
-        const options: PipeOptions<unknown> = {
-          ...(pipe.env === undefined ? {} : { env: pipe.env }),
-          ...(pipe.separateWorkingDir === undefined
-            ? {}
-            : { separateWorkingDir: pipe.separateWorkingDir }),
-          ...(pipe.bufferSize === undefined ? {} : { bufferSize: pipe.bufferSize }),
-          ...(pipe.encoding === undefined ? {} : { encoding: pipe.encoding }),
-          ...(pipe.printPipeContext === undefined
-            ? {}
-            : {
-                printPipeContext: createRemoteFunction(
-                  pipe.printPipeContext,
-                  resolveBroadcast,
-                ) as NonNullable<PipeOptions<unknown>['printPipeContext']>,
-              }),
-          ...(pipe.printRDDElement === undefined
-            ? {}
-            : {
-                printRDDElement: createRemoteFunction(
-                  pipe.printRDDElement,
-                  resolveBroadcast,
-                ) as NonNullable<PipeOptions<unknown>['printRDDElement']>,
-              }),
-        };
-        values = pipePartition(parent, pipe.command, options, signal);
-        break;
-      }
-      case 'mapValues':
-        values = (async function* () {
-          for await (const pair of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            const [key, value] = pair as readonly [unknown, unknown];
-            yield [key, await mapper!(value)] as const;
-          }
-        })();
-        break;
-      case 'flatMapValues':
-        values = (async function* () {
-          for await (const pair of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            const [key, value] = pair as readonly [unknown, unknown];
-            const mapped = await mapper!(value) as SyncOrAsyncIterable<unknown>;
-            for await (const item of iterate(mapped)) yield [key, item] as const;
-          }
-        })();
-        break;
-      case 'foreach':
-        values = (async function* () {
-          for await (const value of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            await mapper!(value);
-          }
-        })();
-        break;
-      case 'foreachPartition':
-        values = (async function* () {
-          await mapper!(parent);
-        })();
-        break;
-      case 'keys':
-        values = (async function* () {
-          for await (const pair of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            yield (pair as readonly [unknown, unknown])[0];
-          }
-        })();
-        break;
-      case 'values':
-        values = (async function* () {
-          for await (const pair of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            yield (pair as readonly [unknown, unknown])[1];
-          }
-        })();
-        break;
-      case 'glom':
-        values = (async function* () {
-          yield await collectAsync(parent, signal);
-        })();
-        break;
-      case 'zipWithIndex':
-        values = (async function* () {
-          let index = operation.start ?? 0n;
-          for await (const value of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            yield [value, index] as const;
-            index += 1n;
-          }
-        })();
-        break;
-      case 'zipWithUniqueId':
-        values = (async function* () {
-          let rowIndex = 0n;
-          const partitionIndex = BigInt(partitionId);
-          const partitionStride = BigInt(operation.numPartitions!);
-          for await (const value of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            yield [value, partitionIndex + rowIndex * partitionStride] as const;
-            rowIndex += 1n;
-          }
-        })();
-        break;
-      case 'sortByKey':
-        values = (async function* () {
-          const compare = (left: readonly [unknown, unknown], right: readonly [unknown, unknown]): number => {
-            const compared = mapper === undefined
-              ? compareDefaultKeys(left[0], right[0])
-              : mapper(left[0], right[0]) as number;
-            if (typeof compared !== 'number' || !Number.isFinite(compared)) {
-              throw invalidArgument('Remote sort comparator must return a number that is finite');
-            }
-            return operation.ascending === false ? -compared : compared;
-          };
-          if (operation.memoryLimitBytes !== undefined && spillStore !== undefined) {
-            yield* remoteSortedPairs(
-              parent,
-              compare,
-              operation.memoryLimitBytes,
-              spillStore,
-              signal,
-              partitionId,
-            );
-            return;
-          }
-          const pairs = await collectAsync(parent, signal) as (readonly [unknown, unknown])[];
-          pairs.sort(compare);
-          yield* pairs;
-        })();
-        break;
-      case 'takeOrdered':
-        values = (async function* () {
-          const compare = (left: unknown, right: unknown): number => {
-            const compared = mapper === undefined
-              ? compareDefaultKeys(left, right)
-              : mapper(left, right) as number;
-            if (typeof compared !== 'number') {
-              throw invalidArgument('Remote takeOrdered comparator must return a number');
-            }
-            return operation.ascending === false ? -compared : compared;
-          };
-          const candidates: unknown[] = [];
-          for await (const value of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            addRemoteOrderedCandidate(candidates, value, operation.limit!, compare);
-          }
-          yield* sortValues(candidates, compare);
-        })();
-        break;
-      case 'combineByKey': {
-        const combine = operation.combineByKey;
-        if (combine === undefined) {
-          throw invalidArgument('Remote combine operation is missing its merge callback');
+/** Applies one operation of a remote plan to the rows of a partition. */
+function remoteOperationRows(
+  operation: RemoteRDDOperation,
+  parent: RowIterator<unknown>,
+  partitionId: number,
+  signal: AbortSignal,
+  resolveBroadcast: RemoteBroadcastResolver | undefined,
+  spill: RemoteSpillSpace | undefined,
+): RowIterator<unknown> {
+  const mapper = operation.fn === undefined
+    ? undefined
+    : createRemoteFunction(operation.fn, resolveBroadcast);
+  const sampled = (fractionOf: (row: unknown) => number): RowIterator<unknown> => {
+    const random = seededRandom(operation.seed!, partitionId);
+    return operation.withReplacement
+      ? flatMapRows(parent, (row) => repeatedRows(row, poissonSample(fractionOf(row), random)),
+        signal)
+      : filterRows(parent, (row) => {
+        const fraction = fractionOf(row);
+        return random() < fraction;
+      }, signal);
+  };
+  switch (operation.kind) {
+    case 'map':
+    case 'mapToPair':
+      return mapRows(parent, mapper!);
+    case 'keyBy':
+      return mapRows(parent, (value): MaybePromise<readonly [unknown, unknown]> => {
+        const key = mapper!(value);
+        return isPromiseLike(key)
+          ? Promise.resolve(key).then((resolved) => [resolved, value] as const)
+          : [key, value];
+      });
+    case 'filter':
+      return filterRows(parent, mapper as (value: unknown) => MaybePromise<boolean>, signal);
+    case 'sample':
+      return sampled(() => operation.fraction!);
+    case 'sampleByKey': {
+      const rates = new SparkKeyMap<unknown, number>();
+      for (const [key, fraction] of operation.fractions!) rates.set(key, fraction);
+      return sampled((row) => rates.get(remotePair(row, 'sampleByKey')[0]) ?? 0);
+    }
+    case 'sampleByKeyExactCounts':
+      return deferredRows(async () => {
+        const counts = new SparkKeyMap<unknown, bigint>();
+        await drainRows(new RowStream(parent), signal, (row) => {
+          const [key] = remotePair(row, 'exact sample');
+          const structure = keyStructure(key);
+          const entry = counts.find(key, structure) ?? counts.add(key, 0n, structure);
+          entry.value += 1n;
+        });
+        return arrayRows([[...counts]]);
+      });
+    case 'sampleByKeyExact':
+      return deferredRows(() => exactSampleRows(operation, parent, signal));
+    case 'randomSplit': {
+      const random = seededRandom(operation.seed!, partitionId);
+      return filterRows(parent, () => {
+        const selected = random();
+        return selected >= operation.lowerBound! && selected < operation.upperBound!;
+      }, signal);
+    }
+    case 'filterByKey': {
+      const keys = new SparkKeyMap<unknown, true>().set(operation.key, true);
+      return filterRows(parent, (row) => keys.has(remotePair(row, 'key filter')[0]), signal);
+    }
+    case 'flatMap':
+      return flatMapRows(
+        parent,
+        mapper as (value: unknown) => MaybePromise<SyncOrAsyncIterable<unknown>>,
+        signal,
+      );
+    case 'mapPartitions':
+      return callbackRows([parent], mapper as PartitionCallback, signal);
+    case 'mapPartitionsWithIndex':
+      return callbackRows([parent], (rows: AsyncIterable<unknown>) =>
+        (mapper as PartitionCallback)(partitionId, rows), signal);
+    case 'pipe': {
+      const pipe = operation.pipe!;
+      const options: PipeOptions<unknown> = {
+        ...(pipe.env === undefined ? {} : { env: pipe.env }),
+        ...(pipe.separateWorkingDir === undefined
+          ? {}
+          : { separateWorkingDir: pipe.separateWorkingDir }),
+        ...(pipe.bufferSize === undefined ? {} : { bufferSize: pipe.bufferSize }),
+        ...(pipe.encoding === undefined ? {} : { encoding: pipe.encoding }),
+        ...(pipe.printPipeContext === undefined
+          ? {}
+          : {
+              printPipeContext: createRemoteFunction(
+                pipe.printPipeContext,
+                resolveBroadcast,
+              ) as NonNullable<PipeOptions<unknown>['printPipeContext']>,
+            }),
+        ...(pipe.printRDDElement === undefined
+          ? {}
+          : {
+              printRDDElement: createRemoteFunction(
+                pipe.printRDDElement,
+                resolveBroadcast,
+              ) as NonNullable<PipeOptions<unknown>['printRDDElement']>,
+            }),
+      };
+      return rowsOf(pipePartition(new RowStream(parent), pipe.command, options, signal));
+    }
+    case 'mapValues':
+      return mapRows(parent, (row): MaybePromise<readonly [unknown, unknown]> => {
+        const [key, value] = row as readonly [unknown, unknown];
+        const mapped = mapper!(value);
+        return isPromiseLike(mapped)
+          ? Promise.resolve(mapped).then((resolved) => [key, resolved] as const)
+          : [key, mapped];
+      });
+    case 'flatMapValues':
+      return flatMapRows(parent, (row): MaybePromise<RowStream<unknown>> => {
+        const [key, value] = row as readonly [unknown, unknown];
+        const expand = (values: unknown): RowStream<unknown> => new RowStream(mapRows(
+          rowsOf(values as SyncOrAsyncIterable<unknown>), (item) => [key, item] as const,
+        ));
+        const mapped = mapper!(value);
+        return isPromiseLike(mapped) ? Promise.resolve(mapped).then(expand) : expand(mapped);
+      }, signal);
+    case 'foreach':
+      return deferredRows(async () => {
+        await drainRows(new RowStream(parent), signal, mapper!);
+        return emptyRows();
+      });
+    case 'foreachPartition':
+      return deferredRows(async () => {
+        await mapper!(new RowStream(parent));
+        return emptyRows();
+      });
+    case 'keys':
+      return mapRows(parent, (row) => (row as readonly [unknown, unknown])[0]);
+    case 'values':
+      return mapRows(parent, (row) => (row as readonly [unknown, unknown])[1]);
+    case 'glom':
+      return deferredRows(async () =>
+        arrayRows([await collectAsync(new RowStream(parent), signal)]));
+    case 'zipWithIndex': {
+      let index = operation.start ?? 0n;
+      return mapRows(parent, (value) => [value, index++] as const);
+    }
+    case 'zipWithUniqueId': {
+      let id = BigInt(partitionId);
+      const stride = BigInt(operation.numPartitions!);
+      return mapRows(parent, (value) => {
+        const current = id;
+        id += stride;
+        return [value, current] as const;
+      });
+    }
+    case 'sortByKey': {
+      const compare = (
+        left: readonly [unknown, unknown],
+        right: readonly [unknown, unknown],
+      ): number => {
+        const compared = mapper === undefined
+          ? compareDefaultKeys(left[0], right[0])
+          : mapper(left[0], right[0]) as number;
+        if (typeof compared !== 'number' || !Number.isFinite(compared)) {
+          throw invalidArgument('Remote sort comparator must return a number that is finite');
         }
-        const mergeCombiners = createRemoteFunction(
-          combine.mergeCombiners,
-          resolveBroadcast,
-        );
-        values = (async function* () {
-          const groups = new SparkKeyMap<unknown, unknown>();
-          for await (const row of parent) {
-            const checkpoint = taskCheckpoint(signal, processedRows++);
-            if (checkpoint !== undefined) await checkpoint;
-            if (!Array.isArray(row) || row.length !== 2) {
-              throw invalidArgument('Remote combine input must contain key-value pairs');
-            }
-            const [key, combiner] = row;
-            if (groups.has(key)) {
-              const pending = mergeCombiners(groups.get(key), combiner);
-              groups.set(key, isPromiseLike(pending) ? await pending : pending);
-            } else {
-              groups.set(key, combiner);
-            }
-          }
-          for (const pair of groups) yield pair;
-        })();
-        break;
+        return operation.ascending === false ? -compared : compared;
+      };
+      if (operation.memoryLimitBytes !== undefined && spill !== undefined) {
+        return rowsOf(remoteSortedPairs(
+          new RowStream(parent),
+          compare,
+          operation.memoryLimitBytes,
+          spill,
+          signal,
+          partitionId,
+        ));
       }
+      return deferredRows(async () => {
+        const pairs = await collectAsync(new RowStream(parent), signal);
+        return arrayRows((pairs as (readonly [unknown, unknown])[]).sort(compare), signal);
+      });
+    }
+    case 'takeOrdered': {
+      const compare = (left: unknown, right: unknown): number => {
+        const compared = mapper === undefined
+          ? compareDefaultKeys(left, right)
+          : mapper(left, right) as number;
+        if (typeof compared !== 'number') {
+          throw invalidArgument('Remote takeOrdered comparator must return a number');
+        }
+        return operation.ascending === false ? -compared : compared;
+      };
+      return deferredRows(async () => {
+        const candidates: unknown[] = [];
+        await drainRows(new RowStream(parent), signal, (value) => {
+          addRemoteOrderedCandidate(candidates, value, operation.limit!, compare);
+        });
+        return arrayRows(sortValues(candidates, compare), signal);
+      });
+    }
+    case 'combineByKey': {
+      const combine = operation.combineByKey;
+      if (combine === undefined) {
+        throw invalidArgument('Remote combine operation is missing its merge callback');
+      }
+      const mergeCombiners = createRemoteFunction(combine.mergeCombiners, resolveBroadcast);
+      return deferredRows(async () => {
+        const groups = new SparkKeyMap<unknown, unknown>();
+        await drainRows(new RowStream(parent), signal, (row) => {
+          const [key, combiner] = remotePair(row, 'combine');
+          const structure = keyStructure(key);
+          const entry = groups.find(key, structure);
+          if (entry === undefined) {
+            groups.add(key, combiner, structure);
+            return undefined;
+          }
+          const merged = mergeCombiners(entry.value, combiner);
+          if (isPromiseLike(merged)) {
+            return Promise.resolve(merged).then((resolved) => { entry.value = resolved; });
+          }
+          entry.value = merged;
+          return undefined;
+        });
+        const { records } = groups;
+        return generatedRows(records.length, signal, (index) => {
+          const { key, value } = records[index]!;
+          return [key, value] as const;
+        });
+      });
     }
   }
+}
 
-  return values;
+type PartitionCallback = (...inputs: unknown[]) => MaybePromise<SyncOrAsyncIterable<unknown>>;
+
+function remotePair(row: unknown, input: string): readonly [unknown, unknown] {
+  if (!Array.isArray(row) || row.length !== 2) {
+    throw invalidArgument(`Remote ${input} input must contain key-value pairs`);
+  }
+  return row as unknown as readonly [unknown, unknown];
+}
+
+async function exactSampleRows(
+  operation: RemoteRDDOperation,
+  parent: RowIterator<unknown>,
+  signal: AbortSignal,
+): Promise<RowIterator<unknown>> {
+  const selectedByKey = new SparkKeyMap<unknown, {
+    readonly stratum: number;
+    readonly drawsByIndex: Map<bigint, number[]>;
+    position: bigint;
+  }>();
+  for (const [key, stratum, localIndex, drawIndex] of operation.selections ?? []) {
+    const structure = keyStructure(key);
+    const { value: selection } = selectedByKey.find(key, structure) ??
+      selectedByKey.add(key, { stratum, drawsByIndex: new Map(), position: 0n }, structure);
+    const draws = selection.drawsByIndex.get(localIndex);
+    if (draws === undefined) selection.drawsByIndex.set(localIndex, [drawIndex]);
+    else draws.push(drawIndex);
+  }
+
+  const selected: {
+    readonly stratum: number;
+    readonly drawIndex: number;
+    readonly pair: readonly [unknown, unknown];
+  }[] = [];
+  await drainRows(new RowStream(parent), signal, (row) => {
+    const pair = remotePair(row, 'exact sample');
+    const selection = selectedByKey.get(pair[0]);
+    if (selection === undefined) return;
+    for (const drawIndex of selection.drawsByIndex.get(selection.position) ?? []) {
+      selected.push({ stratum: selection.stratum, drawIndex, pair });
+    }
+    selection.position += 1n;
+  });
+  selected.sort((left, right) =>
+    left.stratum - right.stratum || left.drawIndex - right.drawIndex,
+  );
+  return arrayRows(selected.map(({ pair }) => pair), signal);
 }
 
 function addRemoteOrderedCandidate<T>(
@@ -1044,12 +1033,16 @@ export function getRemoteBroadcastCaptures(
   const visitDescriptor = (descriptor: RemoteFunctionDescriptor): void => {
     if (visited.has(descriptor)) return;
     visited.add(descriptor);
-    for (const capture of Object.values(descriptor.captures)) {
-      if (isRemoteBroadcastCapture(capture)) {
-        captures.set(`${capture.contextId}:${capture.id}`, capture);
-      } else if (isRemoteFunctionCapture(capture)) {
-        visitDescriptor(capture.descriptor);
+    const addBroadcast = (value: unknown): boolean => {
+      if (isRemoteBroadcastCapture(value)) {
+        captures.set(`${value.contextId}:${value.id}`, value);
       }
+      return false;
+    };
+    if (descriptor.shared) containsValue(descriptor.captures, addBroadcast);
+    for (const capture of Object.values(descriptor.captures)) {
+      addBroadcast(capture);
+      if (isRemoteFunctionCapture(capture)) visitDescriptor(capture.descriptor);
     }
   };
   for (const descriptor of descriptors) visitDescriptor(descriptor);
@@ -1077,13 +1070,15 @@ export function createRemoteFunction(
   }
   try {
     const body = `"use strict"; ${declarations.join('\n')} return (${descriptor.source});`;
-    const scope = remoteScope.getStore();
-    const factory = (scope === undefined
-      ? new Function('captures', 'TaskContext', body)
-      : compileFunction(body, ['captures', 'TaskContext'], { parsingContext: scope })
-    ) as (captures: readonly unknown[], taskContext: typeof TaskContext) => unknown;
+    const factory = new Function('captures', 'TaskContext', body) as
+      (captures: readonly unknown[], taskContext: typeof TaskContext) => unknown;
     const captures = Object.values(descriptor.captures)
-      .map((value) => resolveRemoteCapture(value, resolveBroadcast));
+      .map((value) => {
+        const resolved = resolveRemoteCapture(value, resolveBroadcast);
+        return descriptor.shared && resolved === undefined
+          ? mapValues(value, (nested) => resolveRemoteCapture(nested, resolveBroadcast))
+          : resolved ?? value;
+      });
     const fn = factory(captures, TaskContext);
     if (typeof fn !== 'function') throw new TypeError('Remote task source is not a function');
     return fn as (...args: unknown[]) => unknown;
@@ -1094,6 +1089,7 @@ export function createRemoteFunction(
   }
 }
 
+/** Restores a broadcast, accumulator or function, or returns `undefined` for other values. */
 function resolveRemoteCapture(
   value: unknown,
   resolveBroadcast?: RemoteBroadcastResolver,
@@ -1112,7 +1108,7 @@ function resolveRemoteCapture(
   if (isRemoteFunctionCapture(value)) {
     return createRemoteFunction(value.descriptor, resolveBroadcast);
   }
-  if (!isRemoteAccumulatorCapture(value)) return value;
+  if (!isRemoteAccumulatorCapture(value)) return undefined;
   return {
     add(input: unknown): void {
       let normalized: bigint | number;
@@ -1180,14 +1176,13 @@ async function* remoteSortedPairs(
   input: AsyncIterable<unknown>,
   compare: (left: readonly [unknown, unknown], right: readonly [unknown, unknown]) => number,
   memoryLimitBytes: number,
-  store: ShuffleBlockStore,
+  { store, contextId }: RemoteSpillSpace,
   signal: AbortSignal,
   partitionId: number,
 ): AsyncGenerator<readonly [unknown, unknown], void, unknown> {
   if (!Number.isSafeInteger(memoryLimitBytes) || memoryLimitBytes < 1) {
     throw invalidArgument('Remote sort memory limit must be a positive byte count');
   }
-  const contextId = 'remote-sort';
   const shuffleId = `runs-${randomUUID()}`;
   const runs: ShuffleBlockSlice[] = [];
   let chunk: (readonly [unknown, unknown])[] = [];
@@ -1290,10 +1285,7 @@ async function* remoteSortedPairs(
   try {
     for await (const value of input) {
       signal.throwIfAborted();
-      if (!Array.isArray(value) || value.length !== 2) {
-        throw invalidArgument('Remote sort input must contain key-value pairs');
-      }
-      const pair = value as unknown as readonly [unknown, unknown];
+      const pair = remotePair(value, 'sort');
       let serializedBytes: number;
       try {
         serializedBytes = serialize([pair[0], pair[1]]).byteLength + 4;
@@ -1357,18 +1349,6 @@ async function* remoteSortedPairs(
   }
 }
 
-async function* yieldValues(
-  values: readonly unknown[],
-  signal: AbortSignal,
-): AsyncGenerator<unknown, void, unknown> {
-  let rows = 0;
-  for (const value of values) {
-    const checkpoint = taskCheckpoint(signal, rows++);
-    if (checkpoint !== undefined) await checkpoint;
-    yield value;
-  }
-}
-
 async function resolveShuffleValues(
   resolveShuffle: RemoteShuffleResolver,
   source: RemoteShuffleRDDSource,
@@ -1379,25 +1359,22 @@ async function resolveShuffleValues(
     Symbol.asyncIterator in result) {
     return result as AsyncIterable<unknown>;
   }
-  if (Array.isArray(result)) return yieldValues(result, signal);
+  if (Array.isArray(result)) return new RowStream(arrayRows(result, signal));
   throw invalidArgument('Remote shuffle resolver must return an iterable of records');
 }
 
-async function* rangeValues(
+function remoteRangeRows(
   source: Extract<RemoteRDDSource, { readonly kind: 'range' }>,
   partitionId: number,
   signal: AbortSignal,
-): AsyncGenerator<unknown, void, unknown> {
-  const index = BigInt(partitionId);
-  const partitionSize = source.baseSize + (index < source.extraItems ? 1n : 0n);
-  const offset = index * source.baseSize +
-    (index < source.extraItems ? index : source.extraItems);
-  let value = source.start + offset * source.step;
-  let rows = 0;
-  for (let emitted = 0n; emitted < partitionSize; emitted += 1n) {
-    const checkpoint = taskCheckpoint(signal, rows++);
-    if (checkpoint !== undefined) await checkpoint;
-    yield source.outputBigInt ? value : Number(value);
-    value += source.step;
-  }
+): RowIterator<number | bigint> {
+  const start = sliceStart(source.length, partitionId, source.numPartitions);
+  const end = sliceStart(source.length, partitionId + 1, source.numPartitions);
+  return rangeRows(
+    source.start + start * source.step,
+    source.step,
+    end - start,
+    source.outputBigInt,
+    signal,
+  );
 }

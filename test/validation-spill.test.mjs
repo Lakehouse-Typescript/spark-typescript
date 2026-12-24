@@ -130,7 +130,8 @@ test('worker plan execution validates and reads remote spill records', async (t)
   const run = async (values, memoryLimitBytes) => {
     const plan = { source: { kind: 'parallelized', partitions: [values] },
       operations: [{ kind: 'sortByKey', ascending: true, memoryLimitBytes }] };
-    const rows = await executeRemotePlan(plan, 0, 0, signal, undefined, undefined, store);
+    const rows = await executeRemotePlan(plan, 0, 0, signal, undefined, undefined,
+      { store, contextId: 'context' });
     const result = [];
     for await (const row of rows) result.push(row);
     return result;

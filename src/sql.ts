@@ -1,9 +1,28 @@
+import type { KafkaReadOptions } from './kafka-source.js';
+export type { KafkaReadOptions } from './kafka-source.js';
+export type { KafkaReadClient } from './kafka-partition.js';
+import { planIcebergPartitions, type IcebergCatalog } from './iceberg-catalog.js';
+import { fileRows } from './execution/file-blocks.js';
+import { INTERNAL_FACTORY_TOKEN } from './internal.js';
+import { rangeTableProvider } from './execution/columnar.js';
+import { streamResultBatches, type ResultBatchOptions } from './execution/result-stream.js';
+import { projectColumns } from './execution/selection.js';
 import {
+  icebergSource,
+  writableIcebergSource,
+  SqlError,
+  formatDate,
+  formatDecimal,
+  formatInterval,
+  formatTimestamp,
   SqlSession,
 } from 'spark-sql';
 import type {
   Column,
   ColumnBatch,
+  IcebergScanTable,
+  IcebergMutationTable,
+  IcebergSourceOptions,
   QueryExecutionOptions,
   QueryStream,
   SqlSessionOptions,
@@ -11,23 +30,82 @@ import type {
   SqlValue,
   TableProvider,
 } from 'spark-sql';
+import { identifierKey, rddTableProvider } from './execution/rdd-source.js';
+export { rddTableProvider } from './execution/rdd-source.js';
 import { SparkConf } from './conf.js';
 import { invalidArgument } from './errors.js';
 import { SparkContext } from './context.js';
 import type { RDD } from './rdd.js';
 
-const defaultBatchSize = 4_096;
+function workerIcebergTable(
+  context: SparkContext, identifier: string, table: IcebergScanTable,
+): IcebergScanTable {
+  return {
+    ...(table.schema && { schema: table.schema }),
+    ...(table.metadata && { metadata: table.metadata }),
+    async *scanColumns({ columns, snapshotId, ref, where, signal }) {
+      const active = context._outputSignal(signal);
+      active.throwIfAborted();
+      const plans = await planIcebergPartitions(identifier, table, {
+        columns, ...(where && { where }), ...(snapshotId !== undefined && { snapshotId }),
+        ...(ref !== undefined && { ref }),
+      }, context.defaultParallelism);
+      const partitions = context._createRDD<Record<string, unknown>>(
+        INTERNAL_FACTORY_TOKEN, 'IcebergFileRDD', plans.length, [],
+        () => { throw invalidArgument('Iceberg worker scan requires a remote context'); },
+        async id => ({ source: plans[id]!, operations: [] }),
+      );
+      const batch = () => Object.fromEntries(columns.map(name => [name, [] as unknown[]]));
+      let values = batch();
+      let rowCount = 0;
+      for await (const row of fileRows(partitions, active)) {
+        for (const name of columns) values[name]!.push(row[name]);
+        if (++rowCount === 4096) {
+          yield { rowCount, columns: values };
+          values = batch();
+          rowCount = 0;
+        }
+      }
+      if (rowCount) yield { rowCount, columns: values };
+    },
+  };
+}
 
-/** Creates or retrieves a local Spark session. */
+export interface LanceReadOptions {
+  /** Name of the same dataset registered on each remote worker. */
+  readonly workerDataset?: string;
+  readonly versionAsOf?: number | bigint;
+  readonly branch?: string;
+  readonly tag?: string;
+  readonly batchSize?: number;
+}
+
+export interface DeltaReadOptions {
+  /** Name of the same table registered on each remote worker. */
+  readonly workerTable?: string;
+  /** Resolve the table at a particular Delta log version. */
+  readonly versionAsOf?: number | bigint;
+  /** Resolve the last commit at or before this time. */
+  readonly timestampAsOf?: Date | number | string;
+  /** Maximum rows per Delta source batch. */
+  readonly batchSize?: number;
+}
+
+/** Creates or retrieves a Spark session. */
 export class SparkSession {
   static #active: SparkSession | undefined;
 
   readonly sparkContext: SparkContext;
-  readonly #sqlSession: SqlSession;
+  readonly #sqlOptions: SqlSessionOptions;
+  readonly #tables = new Map<string, { readonly name: string; readonly provider: TableProvider }>();
+  #sqlSession: SqlSession;
+  /** Sessions that older DataFrames still read, and their table names. */
+  #olderSessions: { readonly session: WeakRef<SqlSession>; readonly names: Set<string> }[] = [];
   #nextDataFrameTable = 0;
 
   constructor(sparkContext = new SparkContext(), sqlOptions: SqlSessionOptions = {}) {
     this.sparkContext = sparkContext;
+    this.#sqlOptions = sqlOptions;
     this.#sqlSession = new SqlSession(sqlOptions);
   }
 
@@ -47,72 +125,301 @@ export class SparkSession {
     return new DataFrame(this, query, options);
   }
 
-  /** Registers a SQL table provider for queries in this session. */
-  registerTable(name: string, provider: TableProvider): this {
+  /** Half-open signed 64-bit range with a single bigint id column. */
+  range(end: number | bigint): DataFrame;
+  range(start: number | bigint, end: number | bigint, step?: number | bigint, numPartitions?: number): DataFrame;
+  range(first: number | bigint, second?: number | bigint, step: number | bigint = 1n,
+    numPartitions?: number): DataFrame {
     this._assertActive();
-    this.#sqlSession.register(name, provider);
+    const integer = (value: number | bigint): bigint => {
+      if (typeof value !== 'bigint' && !Number.isSafeInteger(value)) {
+        throw invalidArgument('range() requires safe integers or bigint values');
+      }
+      const result = BigInt(value);
+      if (BigInt.asIntN(64, result) !== result) throw invalidArgument('range() requires signed 64-bit values');
+      return result;
+    };
+    const start = second === undefined ? 0n : integer(first);
+    const end = integer(second ?? first);
+    const stride = integer(step);
+    if (stride === 0n) throw invalidArgument('range() step must not be zero');
+    const source = rangeTableProvider(start, end, stride);
+    const session = new SqlSession(this.#sqlOptions);
+    const context = this.sparkContext;
+    if (numPartitions !== undefined || context.isRemote) {
+      const rows = context.range(start, end, stride, numPartitions)
+        .map(context.task((id: bigint): SqlRow => [id]));
+      session.register('range_input', rddTableProvider(rows, source.columns));
+    } else {
+      session.register('range_input', source);
+    }
+    return new DataFrame(this, 'SELECT * FROM range_input', {}, session, source.countRows);
+  }
+
+  registerIcebergCatalog(name: string, catalog: IcebergCatalog): this {
+    this.sparkContext.registerIcebergCatalog(name, catalog);
     return this;
+  }
+
+  /** File and table readers resolve their inputs in private SQL sessions. */
+  readonly read = {
+    format: (format: string): { load(path: string): DataFrame } => {
+      this._assertActive();
+      switch (format.trim().toLowerCase()) {
+        case 'lance': return { load: path => this.read.lance(path) };
+        case 'delta': return { load: path => this.read.delta(path) };
+        case 'iceberg': return { load: name => this.read.iceberg(name) };
+        case 'parquet': return { load: path => this.read.parquet(path) };
+        default: throw invalidArgument('Unsupported DataFrame format: ' + format);
+      }
+    },
+    kafka: (options: KafkaReadOptions): DataFrame => {
+      this._assertActive();
+      if (options.workerClient !== undefined && (!options.workerClient.trim() || !this.sparkContext.isRemote)) {
+        throw invalidArgument('Kafka workerClient requires a name and a remote Spark context');
+      }
+      if (!options.topic?.trim()) throw invalidArgument('Kafka requires a topic');
+      const { batchSize = 1024, startingOffsets = 'earliest', endingOffsets = 'latest' } = options;
+      if (!Number.isSafeInteger(batchSize) || batchSize < 1) {
+        throw invalidArgument('Kafka batchSize requires a positive safe integer');
+      }
+      const settings = {
+        ...options,
+        startingOffsets: typeof startingOffsets === 'object' ? {...startingOffsets} : startingOffsets,
+        endingOffsets: typeof endingOffsets === 'object' ? {...endingOffsets} : endingOffsets,
+      } satisfies KafkaReadOptions;
+      return new DataFrame(this, 'SELECT * FROM kafka_input', {}, async signal => {
+        const active = this.sparkContext._outputSignal(signal);
+        active.throwIfAborted();
+        const { kafkaSource } = await import('./kafka-source.js');
+        const session = new SqlSession(this.#sqlOptions);
+        session.register('kafka_input', await kafkaSource(settings, active, this.sparkContext));
+        return session;
+      });
+    },
+    lance: (path: string | URL, options: LanceReadOptions = {}): DataFrame => {
+      this._assertActive();
+      const location = path.toString();
+      if (!location.trim()) throw invalidArgument('Lance path must not be empty');
+      const settings = { ...options };
+      const { versionAsOf, tag, branch, batchSize } = settings;
+      if (settings.workerDataset !== undefined && (!settings.workerDataset.trim() || !this.sparkContext.isRemote)) {
+        throw invalidArgument('Lance workerDataset requires a name and a remote Spark context');
+      }
+      if (tag !== undefined && (versionAsOf !== undefined || branch !== undefined)) {
+        throw invalidArgument('Choose a Lance tag or a branch and version');
+      }
+      if (versionAsOf !== undefined && (versionAsOf < 1 ||
+          (typeof versionAsOf !== 'bigint' && !Number.isSafeInteger(versionAsOf)))) {
+        throw invalidArgument('Lance versionAsOf requires a positive safe integer or bigint');
+      }
+      if (batchSize !== undefined && (!Number.isSafeInteger(batchSize) || batchSize < 1)) {
+        throw invalidArgument('Lance batchSize requires a positive safe integer');
+      }
+      const source = async (signal?: AbortSignal) => {
+        const active = this.sparkContext._outputSignal(signal);
+        active.throwIfAborted();
+        const { lanceSource } = await import('./lance-source.js');
+        return lanceSource(location, settings, active, this.sparkContext);
+      };
+      return new DataFrame(this, 'SELECT * FROM lance_input', {}, async signal => {
+        const session = new SqlSession(this.#sqlOptions);
+        session.register('lance_input', (await source(signal)).provider);
+        return session;
+      }, async ({signal}) => (await source(signal)).count());
+    },
+    delta: (path: string | URL, options: DeltaReadOptions = {}): DataFrame => {
+      this._assertActive();
+      if (typeof path === 'string' && !path.trim()) throw invalidArgument('Delta path must not be empty');
+      const location = typeof path === 'string' ? path : new URL(path.href);
+      const { versionAsOf: version, timestampAsOf, batchSize, workerTable } = options;
+      if (workerTable !== undefined && (!workerTable.trim() || !this.sparkContext.isRemote)) {
+        throw invalidArgument('Delta workerTable requires a name and a remote Spark context');
+      }
+      if (version !== undefined && timestampAsOf !== undefined) {
+        throw invalidArgument('Choose versionAsOf or timestampAsOf for a Delta read');
+      }
+      if (version !== undefined && (version < 0 || (typeof version !== 'bigint' && !Number.isSafeInteger(version)))) {
+        throw invalidArgument('Delta versionAsOf requires a non-negative safe integer or bigint');
+      }
+      if (batchSize !== undefined && (!Number.isSafeInteger(batchSize) || batchSize < 1)) {
+        throw invalidArgument('Delta batchSize requires a positive safe integer');
+      }
+      const timestamp = timestampAsOf instanceof Date ? new Date(timestampAsOf.getTime()) : timestampAsOf;
+      return new DataFrame(this, 'SELECT * FROM delta_input', {}, async signal => {
+        const active = this.sparkContext._outputSignal(signal);
+        active.throwIfAborted();
+        const [{ openTable }, { deltaSource }] = await Promise.all([
+          import('delta-typescript'), import('delta-typescript/sql'),
+        ]);
+        active.throwIfAborted();
+        const table = await openTable(location, {
+          ...(version !== undefined && { version }), ...(timestamp !== undefined && { timestamp }),
+        });
+        active.throwIfAborted();
+        const session = new SqlSession(this.#sqlOptions);
+        session.register('delta_input', workerTable
+          ? (await import('./delta-source.js')).workerDeltaSource(this.sparkContext, table, workerTable, active, batchSize)
+          : deltaSource(table, batchSize === undefined ? {} : { batchSize }));
+        return session;
+      });
+    },
+    parquet: (path: string | readonly string[]): DataFrame => {
+      this._assertActive();
+      const paths = typeof path === 'string' ? [path] : [...path];
+      if (!paths.length || paths.some(item => !item.trim())) throw invalidArgument('Parquet path must not be empty');
+      const source = async (signal?: AbortSignal) => {
+        signal?.throwIfAborted();
+        const { parquetSource } = await import('./parquet-source.js');
+        return parquetSource(this.sparkContext, paths, signal);
+      };
+      return new DataFrame(this, 'SELECT * FROM parquet_input', {}, async (signal) => {
+        const session = new SqlSession(this.#sqlOptions);
+        const provider = icebergSource((await source(signal)).table);
+        session.register('parquet_input', {
+          columns: provider.columns, scan: request => provider.scan(request),
+        });
+        return session;
+      }, async ({ signal }) => (await source(signal)).count);
+    },
+    iceberg: (table: string | IcebergScanTable, options: IcebergSourceOptions = {}): DataFrame => {
+      this._assertActive();
+      const open = (handle: IcebergScanTable) => {
+        const session = new SqlSession(this.#sqlOptions);
+        session.register('iceberg_input', icebergSource(handle, options));
+        return session;
+      };
+      return new DataFrame(this, 'SELECT * FROM iceberg_input', {}, typeof table === 'string'
+        ? async signal => {
+            const handle = await this.sparkContext._loadIcebergTable(table, signal);
+            if (!('scanColumns' in handle) || typeof handle.scanColumns !== 'function') {
+              throw invalidArgument('The Iceberg catalog table must support column scans');
+            }
+            const source = handle as IcebergScanTable;
+            return open(this.sparkContext.isRemote ? workerIcebergTable(this.sparkContext, table, source) : source);
+          }
+        : open(table));
+    },
+  };
+
+  table(name: string): DataFrame {
+    return this.sql(`SELECT * FROM ${quoteIdentifier(name)}`);
+  }
+
+  /** @internal */
+  async _appendDataFrame(frame: DataFrame, name: string, signal?: AbortSignal) {
+    this._assertActive();
+    signal?.throwIfAborted();
+    if (this.#sqlOptions.access === 'restricted') {
+      throw new SqlError('ACCESS_DENIED', 'Restricted sessions do not execute SQL writes');
+    }
+    let target = this.#tables.get(identifierKey(name))?.provider;
+    if (!target) {
+      if (!name.includes('.')) throw invalidArgument(`Unknown destination table: ${name}`);
+      const table = await this.sparkContext._loadIcebergTable(name, signal);
+      if (!('append' in table) || typeof table.append !== 'function' ||
+          !('scanColumns' in table) || typeof table.scanColumns !== 'function') {
+        throw invalidArgument('Iceberg destination requires a writable table: ' + name);
+      }
+      target = writableIcebergSource(table as IcebergMutationTable);
+    }
+    const input = await frame._bindForAction();
+    const columns = await input.schema();
+    const names = columns.map(column => column.name);
+    if (new Set(names.map(identifierKey)).size !== names.length) {
+      throw invalidArgument('Append requires unique DataFrame column names');
+    }
+    const writer = new SqlSession(this.#sqlOptions);
+    writer.register('output_table', target);
+    writer.register('input_frame', input.asTableProvider(columns));
+    const fields = names.map(quoteIdentifier).join(', ');
+    return writer.execute(
+      `INSERT INTO output_table (${fields}) SELECT * FROM input_frame`,
+      signal === undefined ? {} : { signal },
+    );
+  }
+
+  /** Registers a SQL table provider for queries in this session. */
+  registerTable(name: string, provider: TableProvider, options: RegisterTableOptions = {}): this {
+    this._assertActive();
+    const key = identifierKey(name);
+    if (options.replace === true && this.#tables.has(key)) {
+      this.#rebuildTables(key, { name, provider });
+      return this;
+    }
+    this.#sqlSession.register(name, provider);
+    this.#tables.set(key, { name, provider });
+    for (const { session, names } of this.#olderSessions) {
+      if (names.has(key)) continue;
+      session.deref()?.register(name, provider);
+      names.add(key);
+    }
+    return this;
+  }
+
+  /**
+   * Removes a table so its name can be used again. Returns whether it existed.
+   * DataFrames that were created earlier keep reading the removed table.
+   */
+  dropTable(name: string): boolean {
+    this._assertActive();
+    const key = identifierKey(name);
+    if (!this.#tables.has(key)) return false;
+    this.#rebuildTables(key);
+    return true;
+  }
+
+  /**
+   * SQL sessions cannot forget a table, so a new one takes over the others.
+   * Older DataFrames keep the old session, which still receives new tables.
+   */
+  #rebuildTables(
+    key: string,
+    replacement?: { readonly name: string; readonly provider: TableProvider },
+  ): void {
+    const tables = new Map(this.#tables);
+    if (replacement === undefined) tables.delete(key);
+    else tables.set(key, replacement);
+    const session = new SqlSession(this.#sqlOptions);
+    for (const { name, provider } of tables.values()) session.register(name, provider);
+    this.#olderSessions = this.#olderSessions.filter(({ session: older }) =>
+      older.deref() !== undefined);
+    this.#olderSessions.push({
+      session: new WeakRef(this.#sqlSession), names: new Set(this.#tables.keys()),
+    });
+    this.#sqlSession = session;
+    this.#tables.clear();
+    for (const [tableKey, table] of tables) this.#tables.set(tableKey, table);
   }
 
   createDataFrame(
     rows: RDD<SqlRow>,
     schema: readonly Column[],
     tableName?: string,
+    options: RegisterTableOptions = {},
   ): DataFrame {
     this._assertActive();
     if (rows.context !== this.sparkContext) {
       throw invalidArgument('DataFrame RDD must belong to this SparkSession');
     }
-    if (schema.length === 0) {
-      throw invalidArgument('DataFrame schema must contain at least one column');
-    }
     const name = tableName ?? `_spark_dataframe_${this.#nextDataFrameTable}`;
     this.#nextDataFrameTable += 1;
-    const columns = schema.map((column) => ({ ...column }));
-    const positions = new Map(
-      columns.map((column, index) => [identifierKey(column.name), index]),
-    );
-    if (positions.size !== columns.length || columns.some(({ name: columnName }) =>
-      columnName.trim().length === 0)) {
-      throw invalidArgument('DataFrame column names must be non-empty and unique');
-    }
-
-    const source: TableProvider & { readonly estimatedRows?: number } = {
-      columns,
-      async *scan(request): AsyncGenerator<ColumnBatch, void, unknown> {
-        const projection = request.columns.map((column) => {
-          const position = positions.get(identifierKey(column.name));
-          if (position === undefined) {
-            throw invalidArgument(`Unknown DataFrame column ${column.name}`);
-          }
-          return position;
-        });
-        let batchRows: SqlRow[] = [];
-        for await (const row of rows.toLocalIterator(
-          request.signal === undefined ? {} : { signal: request.signal },
-        )) {
-          validateDataFrameRow(row, columns);
-          batchRows.push(row);
-          if (batchRows.length >= defaultBatchSize) {
-            yield makeBatch(batchRows, projection);
-            batchRows = [];
-          }
-        }
-        if (batchRows.length > 0) yield makeBatch(batchRows, projection);
-      },
-    };
-    this.#sqlSession.register(name, source);
+    const source = rddTableProvider(rows, schema);
+    this.registerTable(name, source, options);
     return this.sql(`SELECT * FROM ${quoteIdentifier(name)}`);
   }
 
-  async registerDataFrameAsTable(dataFrame: DataFrame, name: string): Promise<this> {
+  async registerDataFrameAsTable(
+    dataFrame: DataFrame,
+    name: string,
+    options: RegisterTableOptions = {},
+  ): Promise<this> {
     this._assertActive();
     if (dataFrame.session !== this) {
       throw invalidArgument('DataFrame belongs to a different SparkSession');
     }
     const columns = await dataFrame.schema();
-    this.#sqlSession.register(name, dataFrame.asTableProvider(columns));
-    return this;
+    return this.registerTable(name, dataFrame.asTableProvider(columns), options);
   }
 
   async stop(): Promise<void> {
@@ -135,6 +442,11 @@ export class SparkSession {
   static activate(session: SparkSession): void {
     SparkSession.#active = session;
   }
+}
+
+export interface RegisterTableOptions {
+  /** Replaces a table that already has this name. */
+  readonly replace?: boolean;
 }
 
 /** Configures a SparkSession before creating it. */
@@ -182,27 +494,55 @@ export class SparkSessionBuilder {
   getOrCreate(): SparkSession {
     const active = SparkSession.getActiveSession();
     if (active !== undefined) return active;
+    const ignored = this.#conf.getAll().map(([key]) => key).filter((key) =>
+      key.startsWith('spark.sql.') && key !== 'spark.sql.autoBroadcastJoinThreshold' &&
+      key !== 'spark.sql.adaptive.advisoryPartitionSizeInBytes');
+    if (ignored.length > 0) {
+      process.emitWarning(`These settings have no effect in spark-typescript: ${ignored.join(', ')}. ` +
+        'Use sqlOptions() to configure SQL queries');
+    }
     const session = new SparkSession(new SparkContext(this.#conf), this.#sqlOptions);
     SparkSession.activate(session);
     return session;
   }
 }
 
+type FrameSession = SqlSession | ((signal?: AbortSignal) => Promise<SqlSession>);
+
 /** A lazily planned SQL query over the Spark SQL session. */
 export class DataFrame {
   readonly session: SparkSession;
   readonly #query: string;
   readonly #options: QueryExecutionOptions;
+  readonly #sqlSession: FrameSession;
+  readonly #sourceCount: ((options: QueryExecutionOptions) => Promise<bigint>) | undefined;
 
   /** @internal */
   constructor(
     session: SparkSession,
     query: string,
     options: QueryExecutionOptions,
+    sqlSession: FrameSession = session.sqlSession,
+    sourceCount?: (options: QueryExecutionOptions) => Promise<bigint>,
   ) {
+    this.#sourceCount = sourceCount;
     this.session = session;
     this.#query = query;
     this.#options = options;
+    // The query keeps reading the tables it was written for after one is replaced.
+    this.#sqlSession = sqlSession;
+  }
+
+  /** @internal Resolve a lazy source once across schema discovery and execution. */
+  async _bindForAction(): Promise<DataFrame> {
+    if (typeof this.#sqlSession !== 'function') return this;
+    const sql = await this.#resolveSession(this.#readOptions().signal);
+    return new DataFrame(this.session, this.#query, this.#options, sql);
+  }
+
+  /** Append by column name to a registered provider or a qualified Iceberg table. */
+  writeTo(name: string) {
+    return { append: () => this.session._appendDataFrame(this, name, this.#options.signal) };
   }
 
   select(...expressions: readonly string[]): DataFrame {
@@ -277,6 +617,7 @@ export class DataFrame {
   }
 
   async count(): Promise<bigint> {
+    if (this.#sourceCount) return this.#sourceCount(this.#readOptions());
     const stream = await this.#openStream();
     const iterator = stream.rows[Symbol.asyncIterator]();
     let count = 0n;
@@ -343,23 +684,8 @@ export class DataFrame {
           }
           return position;
         });
-        const stream = await dataFrame.#openStream(request.signal);
-        const iterator = stream.rows[Symbol.asyncIterator]();
-        let batchRows: SqlRow[] = [];
-        try {
-          for (;;) {
-            request.signal?.throwIfAborted();
-            const next = await iterator.next();
-            if (next.done) break;
-            batchRows.push(next.value);
-            if (batchRows.length >= defaultBatchSize) {
-              yield makeBatch(batchRows, projection);
-              batchRows = [];
-            }
-          }
-          if (batchRows.length > 0) yield makeBatch(batchRows, projection);
-        } finally {
-          await iterator.return?.();
+        for await (const batch of dataFrame.toColumnBatches({ signal: request.signal })) {
+          yield projectColumns(batch, projection);
         }
       },
     };
@@ -377,23 +703,62 @@ export class DataFrame {
 
   #derive(query: string): DataFrame {
     this.session._assertActive();
-    return new DataFrame(this.session, query, this.#options);
+    return new DataFrame(this.session, query, this.#options, this.#sqlSession);
   }
 
   #source(): string {
-    return `(${this.#query}) AS ${quoteIdentifier('_spark_dataframe_source')}`;
+    return `${subquery(this.#query)} AS ${quoteIdentifier('_spark_dataframe_source')}`;
   }
 
-  #openStream(signal?: AbortSignal): Promise<QueryStream> {
+  /** Read rows lazily and close the query when the consumer stops. */
+  async *toLocalIterator(signal?: AbortSignal): AsyncGenerator<SqlRow, void, unknown> {
+    const stream = await this.#openStream(signal);
+    yield* stream.rows;
+  }
+
+  /** Borrow each batch until the next read, or request an owned copy. */
+  async *toColumnBatches(
+    options: ResultBatchOptions & { signal?: AbortSignal | undefined } = {},
+  ): AsyncGenerator<ColumnBatch, void, unknown> {
+    const queryOptions = this.#readOptions(options.signal);
+    const sql: SqlSession & {
+      streamBatches?(query: string, options: QueryExecutionOptions & ResultBatchOptions):
+        Promise<{ batches: AsyncIterable<ColumnBatch> }>;
+    } = await this.#resolveSession(queryOptions.signal);
+    const { batchSize, copy } = options;
+    if (sql.streamBatches) {
+      const stream = await sql.streamBatches(this.#query, { ...queryOptions, batchSize, copy });
+      yield* stream.batches;
+      return;
+    }
+    const stream = await sql.stream(this.#query, queryOptions);
+    yield* streamResultBatches<SqlValue>({
+      width: stream.columns.length, rows: () => stream.rows,
+    }, options, queryOptions.signal);
+  }
+
+  #resolveSession(signal?: AbortSignal) {
+    return typeof this.#sqlSession === 'function' ? this.#sqlSession(signal) : this.#sqlSession;
+  }
+
+  async #openStream(signal?: AbortSignal): Promise<QueryStream> {
+    const options = this.#readOptions(signal);
+    const session = await this.#resolveSession(options.signal);
+    return session.stream(this.#query, options);
+  }
+
+  #readOptions(signal?: AbortSignal): QueryExecutionOptions {
     const signals = [this.#options.signal, signal]
       .filter((item): item is AbortSignal => item !== undefined);
     const effectiveSignal = signals.length > 1
       ? AbortSignal.any(signals)
       : signals[0];
-    return this.session.sqlSession.stream(this.#query, {
+    // Reading the property reports a stopped session.
+    void this.session.sqlSession;
+    return {
       ...this.#options,
       ...(effectiveSignal === undefined ? {} : { signal: effectiveSignal }),
-    });
+    };
   }
 }
 
@@ -407,6 +772,12 @@ export class GroupedDataFrame {
     this.#expressions = expressions;
   }
 
+  sum(...columns: readonly string[]): DataFrame {
+    validateExpressions('sum', columns);
+    return this.agg(...columns.map(name =>
+      `SUM(${quoteIdentifier(name)}) AS ${quoteIdentifier(`sum(${name})`)}`));
+  }
+
   agg(...aggregates: readonly string[]): DataFrame {
     validateExpressions('agg', aggregates);
     const selection = [...this.#expressions, ...aggregates].join(', ');
@@ -414,7 +785,7 @@ export class GroupedDataFrame {
       ? ''
       : ` GROUP BY ${this.#expressions.join(', ')}`;
     return this.#dataFrame.deriveQuery(
-      `SELECT ${selection} FROM (${this.#dataFrame.queryText}) ` +
+      `SELECT ${selection} FROM ${subquery(this.#dataFrame.queryText)} ` +
         `AS ${quoteIdentifier('_spark_group_source')}${grouping}`,
     );
   }
@@ -433,68 +804,22 @@ function validateExpression(name: string, expression: string): void {
   }
 }
 
+/**
+ * Puts a query in parentheses. A comment at its end must not hide the closing
+ * one, and a final semicolon is not allowed inside.
+ */
+function subquery(query: string): string {
+  const tokens = /'(?:[^'\\]|\\[^]|'')*'|"(?:[^"\\]|\\[^]|"")*"|`(?:[^`]|``)*`|--[^\n]*|\/\*[^]*?\*\/|\s+|[^]/gu;
+  let last: { readonly text: string; readonly index: number } | undefined;
+  for (const { 0: text, index } of query.matchAll(tokens)) {
+    if (!/^(?:--|\/\*|\s)/u.test(text)) last = { text, index };
+  }
+  const end = last?.text === ';' ? last.index : query.length;
+  return `(${query.slice(0, end)}\n)`;
+}
+
 function quoteIdentifier(value: string): string {
   return `\`${value.replaceAll('`', '``')}\``;
-}
-
-function identifierKey(value: string): string {
-  return value.toLocaleLowerCase('en-US');
-}
-
-function makeBatch(rows: readonly SqlRow[], projection: readonly number[]): ColumnBatch {
-  return {
-    rowCount: rows.length,
-    vectors: projection.map((position) => ({
-      get(index: number): SqlValue {
-        const row = rows[index];
-        if (row === undefined || index < 0 || index >= rows.length) {
-          throw invalidArgument('DataFrame scan requested an unknown row');
-        }
-        const value = row[position];
-        if (value === undefined) {
-          throw invalidArgument('DataFrame row does not match its schema');
-        }
-        return value;
-      },
-    })),
-  };
-}
-
-function validateDataFrameRow(row: SqlRow, columns: readonly Column[]): void {
-  if (!Array.isArray(row) || row.length !== columns.length) {
-    throw invalidArgument('DataFrame row does not match its schema');
-  }
-  for (let index = 0; index < row.length; index += 1) {
-    const value = row[index];
-    const column = columns[index]!;
-    if (value === undefined || (value === null && column.nullable === false) ||
-      (value !== null && !matchesColumnType(value, column.type))) {
-      throw invalidArgument('DataFrame row does not match its schema');
-    }
-  }
-}
-
-function matchesColumnType(value: SqlValue, type: Column['type']): boolean {
-  switch (type) {
-    case 'unknown': return true;
-    case 'boolean': return typeof value === 'boolean';
-    case 'string': return typeof value === 'string';
-    case 'integer':
-      return typeof value === 'number' && Number.isInteger(value) &&
-        value >= -0x80000000 && value <= 0x7fffffff;
-    case 'bigint':
-      return typeof value === 'bigint'
-        ? value >= -(1n << 63n) && value < (1n << 63n)
-        : typeof value === 'number' && Number.isSafeInteger(value);
-    case 'double': return typeof value === 'number';
-    case 'timestamp':
-    case 'timestamptz':
-      return value !== null && typeof value === 'object' && value.kind === 'timestamp' &&
-        value.withTimeZone === (type === 'timestamptz');
-    default:
-      return value !== null && typeof value === 'object' &&
-        (value.kind === type || (value.kind === 'interval' && value.type === type));
-  }
 }
 
 async function closeRows(stream: QueryStream): Promise<void> {
@@ -504,13 +829,43 @@ async function closeRows(stream: QueryStream): Promise<void> {
 
 function formatValue(value: unknown): string {
   if (value === null || value === undefined) return 'null';
-  if (typeof value === 'bigint') return value.toString();
-  if (typeof value === 'object') {
-    try {
-      return JSON.stringify(value) ?? String(value);
-    } catch {
-      return String(value);
-    }
+  if (typeof value !== 'object') return String(value);
+  if ('kind' in value) {
+    const formatted = formatSqlValue(value as Extract<SqlValue, { readonly kind: string }>);
+    if (formatted !== undefined) return formatted;
   }
-  return String(value);
+  try {
+    return JSON.stringify(value, (_key, item: unknown) =>
+      typeof item === 'bigint' ? item.toString() : item) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/** Formats a SQL value the way Spark's show() prints it. */
+function formatSqlValue(
+  value: Extract<SqlValue, { readonly kind: string }>,
+): string | undefined {
+  switch (value.kind) {
+    case 'decimal': return formatDecimal(value);
+    case 'date': return formatDate(value);
+    case 'timestamp': return formatTimestamp(value).replace('T', ' ');
+    case 'interval': return formatInterval(value);
+    case 'time': return formatTime(value.microseconds);
+    case 'binary': return `[${Array.from(value.bytes, (byte) =>
+      byte.toString(16).toUpperCase().padStart(2, '0')).join(' ')}]`;
+    case 'list': return `[${value.elements.map(formatValue).join(', ')}]`;
+    case 'struct': return `{${Object.values(value.fields).map(formatValue).join(', ')}}`;
+    case 'map': return `{${value.entries.map(([key, item]) =>
+      `${formatValue(key)} -> ${formatValue(item)}`).join(', ')}}`;
+    default: return undefined;
+  }
+}
+
+function formatTime(microseconds: bigint): string {
+  const pad = (value: bigint, width = 2): string => value.toString().padStart(width, '0');
+  const seconds = microseconds / 1_000_000n;
+  const fraction = pad(microseconds % 1_000_000n, 6).replace(/0+$/u, '');
+  return `${pad(seconds / 3_600n)}:${pad(seconds / 60n % 60n)}:${pad(seconds % 60n)}` +
+    (fraction === '' ? '' : `.${fraction}`);
 }

@@ -1,12 +1,28 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { invalidArgument, SparkError } from './errors.js';
 import { INTERNAL_FACTORY_TOKEN, isInternalFactoryToken } from './internal.js';
 import type { SparkContext } from './context.js';
 import type { RDD } from './rdd.js';
+import {
+  closeWithoutWaiting,
+  deferredRows,
+  isPromiseLike,
+  rowsOf,
+  RowStream,
+  taskCheckpoint,
+  type MaybePromise,
+  type RowIterator,
+  type RowStep,
+  type SyncOrAsyncIterable,
+} from './rows.js';
+
+/** @internal */
+export { isPromiseLike } from './rows.js';
+export { taskCheckpoint } from './rows.js';
+export type { MaybePromise, SyncOrAsyncIterable } from './rows.js';
 
 const taskContextStorage = new AsyncLocalStorage<TaskContext>();
-const taskSlotStorage = new AsyncLocalStorage<TaskSlot>();
+const taskSlotStorage = new AsyncLocalStorage<TaskSlot | undefined>();
 const taskAttemptObserverStorage = new AsyncLocalStorage<TaskAttemptObserver>();
 
 /** @internal */
@@ -22,26 +38,6 @@ export function withTaskAttemptObserver<T>(
   operation: () => T,
 ): T {
   return taskAttemptObserverStorage.run(observer, operation);
-}
-
-export type MaybePromise<T> = T | Promise<T>;
-
-/** @internal */
-export function isPromiseLike<T>(value: MaybePromise<T>): value is Promise<T> {
-  return value !== null && (typeof value === 'object' || typeof value === 'function') &&
-    typeof (value as Promise<T>).then === 'function';
-}
-
-export type SyncOrAsyncIterable<T> =
-  | Iterable<T>
-  | AsyncIterable<T>;
-
-/** Checks cancellation and yields periodically during in-memory processing. */
-export function taskCheckpoint(signal: AbortSignal, row: number): Promise<void> | undefined {
-  if ((row & 4095) !== 0) return undefined;
-  signal.throwIfAborted();
-  if (row === 0) return undefined;
-  return yieldToEventLoop().then(() => signal.throwIfAborted());
 }
 
 interface TaskExecutionOptions<T> {
@@ -91,11 +87,6 @@ export class TaskScheduler {
     }
   }
 
-  currentOwner(): symbol | undefined {
-    const slot = taskSlotStorage.getStore();
-    return slot?.belongsTo(this) ? slot.id : undefined;
-  }
-
   track(work: Promise<unknown>): void {
     if (this.#pendingWork.has(work)) return;
     this.#pendingWork.add(work);
@@ -118,9 +109,22 @@ export class TaskScheduler {
     for (const resolve of this.#idleWaiters.splice(0)) resolve();
   }
 
-  wait<T>(promise: Promise<T>, owner: symbol | undefined): Promise<T> {
-    // The owner must keep its slot while producing the shared result.
-    if (owner === this.currentOwner()) return promise;
+  /** Tells whether the caller runs inside a task of this scheduler. */
+  isRunningTask(): boolean {
+    return taskSlotStorage.getStore()?.belongsTo(this) === true;
+  }
+
+  /**
+   * Starts work that several tasks may wait for, outside the current slot. If
+   * the work depended on that slot, two tasks that start one piece of work each
+   * and wait for the other's would block each other forever.
+   */
+  detach<T>(work: () => T): T {
+    return taskSlotStorage.run(undefined, work);
+  }
+
+  /** Waits for shared work and lets other tasks use the slot meanwhile. */
+  wait<T>(promise: Promise<T>): Promise<T> {
     const resumeParent = taskSlotStorage.getStore()?.suspend();
     return resumeParent === undefined ? promise : promise.finally(resumeParent);
   }
@@ -166,7 +170,6 @@ interface SlotResumption {
 }
 
 class TaskSlot {
-  readonly id = Symbol('task-slot');
   readonly #scheduler: TaskScheduler;
   readonly #signal: AbortSignal;
   #held = true;
@@ -392,10 +395,7 @@ export class EvaluationContext {
   readonly #stageForRDD: (rddId: number) => number | undefined;
   readonly #onTaskFailure: (error: unknown) => void;
   readonly #scheduler: TaskScheduler;
-  readonly #shared = new Map<unknown, {
-    readonly promise: Promise<unknown>;
-    readonly owner: symbol | undefined;
-  }>();
+  readonly #shared = new Map<unknown, Promise<unknown>>();
   readonly #cleanup = new Map<unknown, () => MaybePromise<void>>();
   #cleanupPromise: Promise<void> | undefined;
 
@@ -429,12 +429,19 @@ export class EvaluationContext {
     }));
   }
 
-  currentTaskOwner(): symbol | undefined {
-    return this.#scheduler.currentOwner();
+  /** Waits for shared work without holding the slot of the current task. */
+  waitFor<T>(promise: Promise<T>): Promise<T> {
+    return this.#scheduler.wait(promise);
   }
 
-  waitFor<T>(promise: Promise<T>, owner: symbol | undefined): Promise<T> {
-    return this.#scheduler.wait(promise, owner);
+  /** Starts shared work outside the slot of the current task. */
+  detach<T>(work: () => T): T {
+    return this.#scheduler.detach(work);
+  }
+
+  /** Runs shared work like `detach()`, but in a task slot of its own. */
+  runInOwnSlot<T>(work: () => Promise<T>): Promise<T> {
+    return this.detach(() => this.#scheduler.run(this.signal, work));
   }
 
   async collectPartitions<T>(
@@ -539,29 +546,21 @@ export class EvaluationContext {
   }
 
   getOrCreate<T>(key: unknown, create: () => Promise<T>): Promise<T> {
-    const existing = this.#shared.get(key);
-    if (existing !== undefined) {
-      return this.waitFor(existing.promise as Promise<T>, existing.owner);
+    let shared = this.#shared.get(key) as Promise<T> | undefined;
+    if (shared === undefined) {
+      const created = this.detach(() => Promise.resolve().then(create));
+      this.#shared.set(key, created);
+      void created.catch(() => {
+        if (this.#shared.get(key) === created) this.#shared.delete(key);
+      });
+      shared = created;
     }
-
-    const pending = Promise.resolve().then(create);
-    const entry = { promise: pending, owner: this.currentTaskOwner() };
-    this.#shared.set(key, entry);
-    void pending.catch(() => {
-      if (this.#shared.get(key) === entry) this.#shared.delete(key);
-    });
-    return pending;
+    return this.waitFor(shared);
   }
 }
 
-export async function* iterate<T>(
-  values: SyncOrAsyncIterable<T>,
-): AsyncGenerator<T, void, unknown> {
-  if (Symbol.asyncIterator in Object(values)) {
-    for await (const value of values as AsyncIterable<T>) yield value;
-  } else {
-    yield* values as Iterable<T>;
-  }
+export function iterate<T>(values: SyncOrAsyncIterable<T>): RowStream<T> {
+  return new RowStream(deferredRows(() => rowsOf(values)));
 }
 
 export async function collectAsync<T>(
@@ -569,32 +568,45 @@ export async function collectAsync<T>(
   signal?: AbortSignal,
 ): Promise<T[]> {
   const result: T[] = [];
-  const iterator = values[Symbol.asyncIterator]();
-  let completed = false;
-  let rows = 0;
+  // A running task is cancelled by its scheduler. Other callers stop waiting here.
+  const inTask = taskContextStorage.getStore() !== undefined;
+  const rows = rowsOf(values);
   try {
+    signal?.throwIfAborted();
     for (;;) {
-      const inTask = taskContextStorage.getStore() !== undefined;
       if (signal !== undefined) {
-        const checkpoint = taskCheckpoint(signal, rows++);
+        const checkpoint = taskCheckpoint(signal, result.length);
         if (checkpoint !== undefined) await checkpoint;
       }
-      const next = inTask ? await iterator.next() : await nextWithSignal(iterator, signal);
-      if (next.done) {
+      const pending = rows.next();
+      let step: RowStep<T>;
+      if (isPromiseLike(pending)) {
+        step = inTask || signal === undefined
+          ? await pending
+          : await waitWithSignal(pending, signal);
         signal?.throwIfAborted();
-        completed = true;
-        return result;
-      }
-      result.push(next.value);
-    }
-  } finally {
-    if (!completed) {
-      if (signal?.aborted) {
-        closeIteratorWithoutWaiting(iterator);
       } else {
-        await iterator.return?.();
+        step = pending;
       }
+      if (step.done) return result;
+      result.push(step.value);
     }
+  } catch (error) {
+    await closeRows(rows, signal);
+    throw error;
+  }
+}
+
+/** Closes rows after a failure. A cancelled task does not wait for cleanup. */
+async function closeRows(rows: RowIterator<unknown>, signal: AbortSignal | undefined): Promise<void> {
+  if (signal?.aborted) {
+    closeWithoutWaiting(rows);
+    return;
+  }
+  try {
+    await rows.return?.();
+  } catch {
+    // The original failure is reported instead.
   }
 }
 
@@ -604,29 +616,7 @@ export function nextWithSignal<T>(
 ): Promise<IteratorResult<T>> {
   if (signal === undefined) return Promise.resolve().then(() => iterator.next());
   signal.throwIfAborted();
-
-  const slot = taskSlotStorage.getStore();
-  const pending = Promise.resolve().then(() => iterator.next());
-  return new Promise<IteratorResult<T>>((resolve, reject) => {
-    const cleanup = (): void => signal.removeEventListener('abort', onAbort);
-    const onAbort = (): void => {
-      cleanup();
-      slot?.track(pending);
-      reject(signal.reason);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    pending.then(
-      (result) => {
-        cleanup();
-        resolve(result);
-      },
-      (error: unknown) => {
-        cleanup();
-        reject(error);
-      },
-    );
-    if (signal.aborted) onAbort();
-  });
+  return waitWithSignal(Promise.resolve().then(() => iterator.next()), signal);
 }
 
 export async function executeTaskWithRetries<T>(options: TaskExecutionOptions<T>): Promise<T> {
@@ -709,75 +699,111 @@ export function waitWithSignal<T>(
   });
 }
 
-function closeIteratorWithoutWaiting<T>(iterator: AsyncIterator<T>): void {
-  try {
-    void Promise.resolve(iterator.return?.()).catch(() => undefined);
-  } catch {
-    // An aborted task must not wait for asynchronous iterator cleanup.
-  }
-}
-
 export async function collectUpTo<T>(
   values: AsyncIterable<T>,
   limit: number,
   signal: AbortSignal,
 ): Promise<T[]> {
-  const iterator = values[Symbol.asyncIterator]();
+  const source = rowsOf(values);
   const rows: T[] = [];
-  let completed = false;
   let closed = false;
+  let pulling = false;
   const closeOnAbort = (): void => {
-    if (completed || closed) return;
+    // A callback that cancels its own task cannot be closed while it runs.
+    if (closed || pulling) return;
     closed = true;
-    closeIteratorWithoutWaiting(iterator);
+    closeWithoutWaiting(source);
   };
   signal.addEventListener('abort', closeOnAbort, { once: true });
   try {
     while (rows.length < limit) {
       const checkpoint = taskCheckpoint(signal, rows.length);
       if (checkpoint !== undefined) await checkpoint;
-      const next = await iterator.next();
-      if (next.done) {
-        completed = true;
+      pulling = true;
+      const pending = source.next();
+      pulling = false;
+      let step: RowStep<T>;
+      if (isPromiseLike(pending)) {
+        if (signal.aborted) closeOnAbort();
+        step = await pending;
+        signal.throwIfAborted();
+      } else {
+        step = pending;
+      }
+      if (step.done) {
+        closed = true;
         break;
       }
-      rows.push(next.value);
+      rows.push(step.value);
+    }
+    if (!closed) {
+      closed = true;
+      await source.return?.();
     }
     return rows;
+  } catch (error) {
+    if (!closed) {
+      closed = true;
+      await closeRows(source, signal);
+    }
+    throw error;
   } finally {
     signal.removeEventListener('abort', closeOnAbort);
-    if (!completed && !closed) {
-      if (signal.aborted) closeOnAbort();
-      else await iterator.return?.();
-    }
   }
 }
 
-export async function* throwOnAbort<T>(
+/** Checks for cancellation while a callback consumes a partition. */
+export function throwOnAbort<T>(
   values: AsyncIterable<T>,
   signal: AbortSignal,
-): AsyncGenerator<T, void, unknown> {
-  const iterator = values[Symbol.asyncIterator]();
-  let completed = false;
-  let rows = 0;
-  try {
-    for (;;) {
-      const checkpoint = taskCheckpoint(signal, rows++);
-      if (checkpoint !== undefined) await checkpoint;
-      const result = await iterator.next();
-      if (result.done) {
-        completed = true;
-        return;
-      }
-      yield result.value;
-    }
-  } finally {
-    if (!completed) {
-      if (signal.aborted) {
-        closeIteratorWithoutWaiting(iterator);
-      } else {
-        await iterator.return?.();
-      }
-    }
-  }
+): RowStream<T> {
+  const rows = rowsOf(values);
+  let requests = 0;
+  const pull = (): MaybePromise<RowStep<T>> => rows.next();
+  return new RowStream<T>({
+    next() {
+      signal.throwIfAborted();
+      const checkpoint = taskCheckpoint(signal, requests++);
+      return checkpoint === undefined ? rows.next() : checkpoint.then(pull);
+    },
+    return() {
+      if (!signal.aborted) return rows.return?.();
+      closeWithoutWaiting(rows);
+      return undefined;
+    },
+  });
+}
+
+/**
+ * Yields the rows returned by a partition callback, which is called when the
+ * first one is requested. The callback receives a stream for each source.
+ */
+export function callbackRows<Inputs extends readonly AsyncIterable<any>[], U>(
+  sources: readonly RowIterator<unknown>[],
+  callback: (...inputs: Inputs) => MaybePromise<SyncOrAsyncIterable<U>>,
+  signal: AbortSignal,
+): RowIterator<U> {
+  // A cancelled callback must see an error, not what looks like complete input.
+  const inputs = sources.map((source) => throwOnAbort(new RowStream(source), signal));
+  const release = (): Promise<unknown> => Promise.all(inputs.map((input) => input.release()));
+  let running: Promise<void> | undefined;
+  const output = deferredRows<U>(() => {
+    const returned = callback(...inputs as readonly AsyncIterable<unknown>[] as Inputs);
+    if (!isPromiseLike(returned)) return rowsOf(returned);
+    const rows = Promise.resolve(returned).then((values) => rowsOf(values));
+    const finish = (): void => { running = undefined; };
+    running = rows.then(finish, finish);
+    return rows;
+  });
+  return {
+    next: () => output.next(),
+    async return() {
+      const stillRunning = running;
+      await output.return?.();
+      // The callback may have stopped before the end of its input. One that
+      // still runs keeps its input until it has finished.
+      if (stillRunning === undefined) await release();
+      else void stillRunning.then(release);
+    },
+  };
 }

@@ -33,6 +33,53 @@ try {
     ],
     { cwd: consumer, encoding: 'utf8' },
   );
+  const workerTypes = join(consumer, 'worker.mts');
+  await writeFile(workerTypes, `
+import { SparkWorkerServer } from 'spark-typescript';
+void SparkWorkerServer.start({ authToken: 'example', kafkaClients: {}, deltaTables: { orders: "/orders" }, lanceDatasets: { items: "/items" } });
+`);
+  await execFile(process.execPath, [
+    join(repositoryRoot, 'node_modules/typescript/bin/tsc'),
+    '--noEmit', '--strict', '--module', 'nodenext', '--target', 'es2022',
+    '--types', 'node', '--typeRoots', join(repositoryRoot, 'node_modules/@types'), workerTypes,
+  ], { cwd: consumer });
+  // Exercise the embedded engine before making the optional SQL peer available.
+  const embedded = join(consumer, 'embedded.mjs');
+  await writeFile(embedded, `
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    const result = nextResolve(specifier, context);
+    assert.ok(result.url.includes('/spark-typescript/dist/execution/'), result.url);
+    return result;
+  },
+});
+const { bigintRange } = await import('spark-typescript/columnar');
+const { filterColumnBatches, projectColumns } = await import('spark-typescript/execution');
+const input = bigintRange(1n, 5n).batches();
+const [batch] = await Array.fromAsync(filterColumnBatches(input, row => row.index % 2 === 1));
+assert.equal(batch.rowCount, 2);
+assert.equal(projectColumns(batch, [0]).vectors[0].get(1), 4n);
+`);
+  await execFile(process.execPath, [embedded], { cwd: consumer, encoding: 'utf8' });
+  const rddSmoke = join(consumer, 'rdd-provider.mjs');
+  await writeFile(rddSmoke, `
+import assert from 'node:assert/strict';
+import { SparkConf, SparkContext } from 'spark-typescript';
+import { rddTableProvider } from 'spark-typescript/execution/rdd';
+
+const context = new SparkContext(new SparkConf().setMaster('local[2]'));
+try {
+  const rows = context.parallelize([[1], [2], [3]], 2);
+  const provider = rddTableProvider(rows, [{ name: 'id', type: 'integer' }]);
+  assert.equal(await provider.countRows({}), 3n);
+} finally {
+  await context.stop();
+}
+`);
+  await execFile(process.execPath, [rddSmoke], { cwd: consumer, encoding: 'utf8' });
   await symlink(
     join(repositoryRoot, 'node_modules', 'spark-sql'),
     join(consumer, 'node_modules', 'spark-sql'),

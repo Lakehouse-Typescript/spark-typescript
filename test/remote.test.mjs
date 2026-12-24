@@ -1456,6 +1456,36 @@ test('round-robin recovery reports changed partition sizes', async () => {
   }, 1);
 });
 
+test('an isolated missing block only recomputes its own map', async () => {
+  await withRemoteContext(async (context) => {
+    const originalFetch = globalThis.fetch;
+    const repaired = [];
+    let failed = false;
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const block = /^\/v1\/shuffles\/[^/]+\/[^/]+\/(\d+)\/(\d+)\/\d+$/u.exec(url.pathname);
+      if (block && block[1] === '0' && block[2] === '0') {
+        failed = true;
+        return new Response(null, { status: 404 });
+      }
+      if (url.pathname === '/v1/tasks' && options?.method === 'POST') {
+        const task = deserialize(Buffer.from(options.body));
+        if (task.shuffleOutput && task.attemptNumber > 0) repaired.push(task.partitionId);
+      }
+      return originalFetch(input, options);
+    };
+    try {
+      const pairs = [['a', 1], ['b', 2], ['c', 3], ['d', 4]];
+      const result = await context.parallelizePairs(pairs, 4).partitionBy(2).collect();
+      assert.deepEqual(result.sort(), pairs.sort());
+      assert.equal(failed, true);
+      assert.deepEqual([...new Set(repaired)], [0]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }, 1);
+});
+
 test('remote shuffle recovery stops after the configured failure limit', async () => {
   await withRemoteContext(async (context) => {
     const originalFetch = globalThis.fetch;
@@ -2052,4 +2082,18 @@ test('closing a worker cancels active remote tasks and can be repeated', async (
     await context.stop();
     await worker.close();
   }
+});
+
+test('range DataFrames use remote partitions and count directly from bounds', async () => {
+  await withRemoteContext(async (context, workers) => {
+    const spark = new SparkSession(context);
+    const frame = spark.range(11n, -1n, -2n, 4);
+    assert.equal(await frame.count(), 6n);
+    assert.ok(workers.every(worker => worker.completedTaskCount === 0));
+    assert.deepEqual(await frame.collect(), [[11n], [9n], [7n], [5n], [3n], [1n]]);
+    assert.ok(workers.every(worker => worker.completedTaskCount > 0));
+    const min = -(1n << 63n);
+    const wide = context.range(min, 1n, 1n, 1);
+    assert.deepEqual(await wide.take(3), [min, min + 1n, min + 2n]);
+  });
 });

@@ -71,3 +71,12 @@ test('worker maps also use configured remote executors', async (t) => {
   assert.deepEqual(await context.parallelize([2, 3], 2)
     .mapInWorkers((value) => value * factor, { factor }).collect(), [8, 12]);
 });
+
+test('a local worker thread that exits fails its task and is replaced', async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  t.after(() => context.stop());
+  const input = context.parallelize([1, 2], 1);
+  await assert.rejects(input.mapInWorkers(() => process.exit(3)).collect(),
+    /Local worker exited with code 3/);
+  assert.deepEqual(await input.mapInWorkers((value) => value + 1).collect(), [2, 3]);
+});

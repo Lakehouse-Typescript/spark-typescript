@@ -109,7 +109,7 @@ test('parallelizePairs creates keyed partitions directly', async () => {
 test('range creates balanced lazy number and bigint partitions', async () => {
   await withContext(async (context) => {
     assert.deepEqual(await context.range(0, 8, 1, 3).glom().collect(), [
-      [0, 1, 2], [3, 4, 5], [6, 7],
+      [0, 1], [2, 3, 4], [5, 6, 7],
     ]);
     assert.deepEqual(
       await context.range(10n, 0n, -3n, 2).collect(),

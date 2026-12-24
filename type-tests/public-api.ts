@@ -42,6 +42,7 @@ const workerStart: Promise<SparkWorkerServer> = SparkWorkerServer.start({
   authToken: 'this-is-a-long-test-token',
 });
 const workerOptions: SparkWorkerServerOptions = {
+  icebergCatalogs: { wh: { async loadTable() { return { async *scan() { yield { id: 1n }; } }; } } },
   host: '0.0.0.0',
   advertisedHost: 'executor.example',
   authToken: 'this-is-a-long-test-token',
@@ -181,6 +182,17 @@ const session = SparkSession.builder()
   .config('spark.default.parallelism', 2)
   .sqlOptions({ limits: { maxWorkingMemoryBytes: 1024 ** 3 } })
   .getOrCreate();
+const lanceFrame: DataFrame = session.read.lance('items.lance', { versionAsOf: 2n, batchSize: 128 });
+const deltaFrame: DataFrame = session.read.delta('orders', { versionAsOf: 3n, batchSize: 128 });
+const datedDelta: DataFrame = session.read.delta('orders', { timestampAsOf: new Date() });
+const loadedFrame: DataFrame = session.read.format('iceberg').load('wh.sales.orders');
+const groupedSums: DataFrame = loadedFrame.groupBy('region').sum('amount', 'tax');
+const appendResult = loadedFrame.writeTo('wh.sales.orders_copy').append();
+const icebergFrame: DataFrame = session.read.iceberg('wh.sales.orders', { snapshotId: 1n });
+const icebergIds = session.sparkContext.read.iceberg('wh.sales.orders', { columns: ['id'] }).map(row => row.id);
+const parquetFrame: DataFrame = session.read.parquet(['part-1.parquet', 'part-2.parquet'] as const);
+const parquetFile: DataFrame = session.read.parquet('part-1.parquet');
+const partitionedRange: DataFrame = session.range(5n, 0n, -1n, 2);
 const dataFrame: DataFrame = session.createDataFrame(sqlRows, schema, 'items');
 declare const provider: TableProvider;
 const registered: SparkSession = session.registerTable('provider_items', provider);

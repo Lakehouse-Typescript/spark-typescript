@@ -9,7 +9,8 @@ export function structuralKey(value: unknown): string | undefined {
     switch (typeof item) {
       case 'undefined': return 'undefined;';
       case 'boolean': return item ? 'true;' : 'false;';
-      case 'number': return `n${Object.is(item, -0) ? '-0' : String(item)};`;
+      // Zero has one encoding, matching the equality of scalar keys.
+      case 'number': return `n${item};`;
       case 'bigint': return `i${item};`;
       case 'string': return `s${item.length}:${item}`;
       case 'symbol':
@@ -74,11 +75,33 @@ export function structuralKey(value: unknown): string | undefined {
       return `${encode(key)}${encode(descriptor.value)}`;
     }).join('')}}`;
   try {
-    return encode(value);
+    return encodeTuple(value) ?? encode(value);
   } catch {
     // Opaque values retain identity semantics in local keyed operations.
     return undefined;
   }
+}
+
+/** Encodes a short array of strings, numbers and other primitives directly. */
+function encodeTuple(value: unknown): string | undefined {
+  if (!Array.isArray(value) || value.length > 16) return undefined;
+  const { length } = value;
+  // Holes and named properties need the general encoding.
+  if (Object.keys(value).length !== length) return undefined;
+  let encoded = `a${length}:[`;
+  for (let index = 0; index < length; index += 1) {
+    const property = Object.getOwnPropertyDescriptor(value, index);
+    if (property === undefined || property.get !== undefined || property.set !== undefined) {
+      return undefined;
+    }
+    const item: unknown = property.value;
+    if (typeof item === 'string') encoded += `s${item.length}:${item}`;
+    else if (typeof item === 'number') encoded += `n${item};`;
+    else if (typeof item === 'bigint') encoded += `i${item};`;
+    else if (item === null || item === undefined || typeof item === 'boolean') encoded += `${item};`;
+    else return undefined;
+  }
+  return `${encoded}]{}`;
 }
 
 export function hashStructuralKey(key: string): number {

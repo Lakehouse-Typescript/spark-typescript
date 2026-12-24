@@ -49,3 +49,30 @@ for (const remote of [false, true]) {
     assert.throws(() => new HashPartitioner(0), /positive/);
   });
 }
+
+test('combineByKey uses a custom partitioner in both execution modes', async () => {
+  const worker = await SparkWorkerServer.start({ authToken: 'custom-partitioner-token' });
+  try {
+    for (const conf of [
+      new SparkConf().setMaster('local[2]'),
+      new SparkConf().setMaster('remote').setExecutors([worker.url], 'custom-partitioner-token'),
+    ]) {
+      const context = new SparkContext(conf);
+      try {
+        const add = context.task((left, right) => left + right);
+        const combine = (partitioner) => context.parallelizePairs(
+          [[1, 1], [2, 2], [3, 3], [1, 4], [2, 5], [3, 6]], 3,
+        ).combineByKey(context.task((value) => value), add, add, 2, context.task(partitioner))
+          .collectPartitions();
+        const partitions = await combine((key) => key === 1 ? 1 : 0);
+        assert.deepEqual(partitions.map((rows) => rows.sort(([left], [right]) => left - right)),
+          [[[2, 7], [3, 9]], [[1, 5]]]);
+        await assert.rejects(combine(() => 2), /partition/i);
+      } finally {
+        await context.stop();
+      }
+    }
+  } finally {
+    await worker.close();
+  }
+});

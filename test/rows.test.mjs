@@ -1,0 +1,277 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+
+import { SparkConf, SparkContext } from '../dist/index.js';
+import {
+  arrayRows, concatenatedRows, deferredRows, drainRows, emptyRows, filterRows, flatMapRows,
+  mapRows, rowsOf, RowStream,
+} from '../dist/rows.js';
+
+const { signal } = new AbortController();
+const collect = (rows) => Array.fromAsync(new RowStream(rows));
+
+/** Counts how many rows are read and whether the source is closed. */
+function source(values, { wait = false, returnError } = {}) {
+  const state = { read: 0, closed: 0 };
+  return [state, {
+    next() {
+      const step = state.read < values.length
+        ? { done: false, value: values[state.read++] }
+        : { done: true, value: undefined };
+      return wait ? Promise.resolve(step) : step;
+    },
+    return() {
+      state.closed += 1;
+      if (returnError !== undefined) throw returnError;
+    },
+  }];
+}
+
+const later = (callback) => async (...values) => {
+  await null;
+  return callback(...values);
+};
+
+test('row operators agree for direct and asynchronous steps', async () => {
+  const values = [1, 2, 3, 4, 5, 6];
+  const isEven = (value) => value % 2 === 0;
+  const twice = (value) => [value, value * 10];
+  for (const wait of [false, true]) {
+    for (const wrap of [(callback) => callback, later]) {
+      const rows = () => source(values, { wait })[1];
+      assert.deepEqual(await collect(mapRows(rows(), wrap((value) => value + 1))), [2, 3, 4, 5, 6, 7]);
+      assert.deepEqual(await collect(filterRows(rows(), wrap(isEven), signal)), [2, 4, 6]);
+      assert.deepEqual(await collect(flatMapRows(rows(), wrap(twice), signal)), values.flatMap(twice));
+      assert.deepEqual(await collect(flatMapRows(rows(), wrap(async function* (value) {
+        if (isEven(value)) yield* twice(value);
+      }), signal)), [2, 20, 4, 40, 6, 60]);
+      assert.deepEqual(await collect(concatenatedRows(3, (index) => index === 1 ? emptyRows() : rows())),
+        [...values, ...values]);
+      assert.deepEqual(await collect(deferredRows(wrap(() => rows()))), values);
+    }
+  }
+  // Mappers may change between direct values and promises.
+  assert.deepEqual(await collect(filterRows(mapRows(arrayRows(values), (value) =>
+    value % 3 === 0 ? Promise.resolve(value) : value), (value) =>
+    value % 2 === 0 ? Promise.resolve(value > 2) : value > 2, signal)), [3, 4, 5, 6]);
+});
+
+test('sources accept iterables, promises as rows and nothing else', async () => {
+  assert.deepEqual(await collect(rowsOf(new Set([1, Promise.resolve(2)]))), [1, 2]);
+  assert.deepEqual(await collect(rowsOf('ab')), ['a', 'b']);
+  assert.deepEqual(await collect(arrayRows([Promise.resolve(1), 2], signal)), [1, 2]);
+  assert.deepEqual(await collect(rowsOf((async function* () { yield 1; })())), [1]);
+  assert.throws(() => rowsOf(5), /Expected an iterable of rows, received number/);
+  assert.throws(() => rowsOf(null), /received null/);
+  assert.throws(() => rowsOf({}), /received \[object Object\]/);
+});
+
+test('rows are pulled one at a time and sources close once', async () => {
+  const [state, rows] = source([1, 2, 3, 4]);
+  const stream = new RowStream(filterRows(mapRows(rows, (value) => value * 2), (value) => value > 2, signal));
+  assert.equal(state.read, 0);
+  assert.deepEqual(await stream.next(), { done: false, value: 4 });
+  assert.equal(state.read, 2);
+  await stream.return();
+  await stream.return();
+  assert.deepEqual(state, { read: 2, closed: 1 });
+  assert.deepEqual(await stream.next(), { done: true, value: undefined });
+
+  const [finished, all] = source([1]);
+  assert.deepEqual(await collect(all), [1]);
+  assert.equal(finished.closed, 0, 'an exhausted source has nothing to close');
+});
+
+test('errors close every source and are not replaced by cleanup errors', async () => {
+  for (const wait of [false, true]) {
+    const [outer, outerRows] = source([1, 2], { wait, returnError: new Error('cleanup') });
+    const [inner, innerRows] = source([1, 2], { wait });
+    const rows = mapRows(flatMapRows(outerRows, () => new RowStream(innerRows), signal), () => {
+      throw new Error('mapper');
+    });
+    await assert.rejects(collect(rows), /mapper/);
+    assert.deepEqual([outer.closed, inner.closed], [1, 1]);
+  }
+});
+
+test('concurrent requests are answered in order', async () => {
+  const waits = [20, 1, 10];
+  const stream = new RowStream(mapRows(arrayRows(waits), async (wait) => {
+    await delay(wait);
+    return wait;
+  }));
+  const steps = [stream.next(), stream.next(), stream.return(), stream.next()];
+  assert.deepEqual((await Promise.all(steps)).map(({ value }) => value), [20, 1, undefined, undefined]);
+});
+
+test('a source that opens after its consumer has gone is closed', async () => {
+  const [state, rows] = source([1]);
+  const opening = Promise.withResolvers();
+  const deferred = deferredRows(() => opening.promise);
+  const step = deferred.next();
+  deferred.return();
+  opening.resolve(rows);
+  assert.equal((await step).done, true);
+  assert.deepEqual(state, { read: 0, closed: 1 });
+
+  const [late, lateRows] = source([1]);
+  const mapping = Promise.withResolvers();
+  const expanded = flatMapRows(arrayRows([0]), () => mapping.promise, signal);
+  const pending = expanded.next();
+  await expanded.return();
+  mapping.resolve(new RowStream(lateRows));
+  assert.equal((await pending).done, true);
+  assert.equal(late.closed, 1);
+});
+
+test('draining gives timers a turn and stops soon after cancellation', async () => {
+  const controller = new AbortController();
+  const [state, rows] = source({ length: Infinity });
+  setTimeout(() => controller.abort(new Error('enough')), 30);
+  let visited = 0;
+  await assert.rejects(
+    drainRows(new RowStream(rows), controller.signal, () => { visited += 1; }), /enough/,
+  );
+  assert.ok(visited > 100);
+  assert.equal(state.closed, 1);
+});
+
+test('user iterators inside a pipeline are released when an action stops early', async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[2]'));
+  t.after(() => context.stop());
+  let released = 0;
+  const rows = context.parallelize([1, 2, 3], 1).mapPartitions(async function* (values) {
+    try {
+      for await (const value of values) yield value;
+    } finally {
+      released += 1;
+    }
+  });
+  assert.deepEqual(await rows.map((value) => value + 1).take(1), [2]);
+  await assert.rejects(rows.map(() => { throw new Error('stop'); }).collect(), /stop/);
+  for await (const value of rows.toLocalIterator()) {
+    assert.equal(value, 1);
+    break;
+  }
+  assert.equal(released, 3);
+});
+
+test('errors thrown while a source is read or closed become rejections', async () => {
+  const failing = new RowStream({
+    next() { throw new Error('read failed'); },
+    return() {},
+  });
+  await assert.rejects(failing.next(), /read failed/);
+  assert.deepEqual(await failing.next(), { done: true, value: undefined });
+
+  const closeError = new Error('close failed');
+  const [, rows] = source([1, 2], { returnError: closeError });
+  const stream = new RowStream(rows);
+  assert.deepEqual(await stream.next(), { done: false, value: 1 });
+  await assert.rejects(stream.return(), closeError);
+});
+
+test('operators without output give timers a turn and can be cancelled', async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  t.after(() => context.stop());
+  const endless = context.parallelize([0], 1).mapPartitions(function* () {
+    for (let value = 0; ; value += 1) yield value;
+  });
+  for (const rows of [
+    endless.filter(() => false), endless.filter(async () => false),
+    endless.flatMap(() => []), endless.flatMap(async () => []),
+  ]) {
+    await assert.rejects(rows.count({ signal: AbortSignal.timeout(30) }), { name: 'TimeoutError' });
+  }
+  await assert.rejects(
+    endless.mapToPair((value) => [value + 1, value]).lookup(0, { signal: AbortSignal.timeout(30) }),
+    { name: 'TimeoutError' },
+  );
+});
+
+test('a cancelled partition callback sees an error instead of the end of its input', async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[2]'));
+  t.after(() => context.stop());
+  for (const run of [(rows, options) => rows.take(1, options), (rows, options) => rows.collect(options)]) {
+    const controller = new AbortController();
+    const outcome = Promise.withResolvers();
+    const rows = context.parallelize([1, 2, 3, 4], 1).mapPartitions(async (values) => {
+      let seen = 0;
+      try {
+        for await (const _value of values) {
+          seen += 1;
+          if (seen === 2) controller.abort(new Error('cancelled'));
+          await delay(1);
+        }
+        outcome.resolve(`complete after ${seen}`);
+      } catch (error) {
+        outcome.resolve(error.message);
+      }
+      return [seen];
+    });
+    await assert.rejects(run(rows, { signal: controller.signal }), /cancelled/);
+    assert.equal(await outcome.promise, 'cancelled');
+  }
+});
+
+test('an action does not wait for input that its callback gave up on', { timeout: 5_000 }, async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  t.after(() => context.stop());
+  const rows = context.parallelize([1], 1).map(() => new Promise(() => {}))
+    .mapPartitions(async function* (values) {
+      yield await Promise.race([values[Symbol.asyncIterator]().next(), delay(5, 'fallback')]);
+      yield 'more';
+    });
+  assert.deepEqual(await rows.take(1), ['fallback']);
+  assert.deepEqual(await rows.collect(), ['fallback', 'more']);
+});
+
+test('callbacks may return thenables and iterators may yield promises', async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  t.after(() => context.stop());
+  const thenable = (value) => ({ then(resolve) { resolve(value); } });
+  const numbers = context.parallelize([1, 2], 1);
+  assert.deepEqual(await numbers.map((value) => thenable(value * 2)).collect(), [2, 4]);
+  assert.deepEqual(await numbers.filter((value) => thenable(value > 1)).collect(), [2]);
+  assert.deepEqual(await numbers.mapPartitions(() => thenable([7])).collect(), [7]);
+  assert.equal(await numbers.reduce((left, right) => thenable(left + right)), 3);
+  const custom = { [Symbol.asyncIterator]() {
+    let next = 0;
+    return { next: async () => ({ done: next === 2, value: Promise.resolve(next++) }) };
+  } };
+  assert.deepEqual(await numbers.mapPartitions(() => custom).collect(), [0, 1]);
+  class Reversed extends Array {
+    * [Symbol.iterator]() { for (let index = this.length; index > 0; index -= 1) yield this[index - 1]; }
+  }
+  assert.deepEqual(await numbers.mapPartitions(() => Reversed.from([1, 2, 3])).collect(), [3, 2, 1]);
+});
+
+test('a generator that cancels its own action is closed', async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  t.after(() => context.stop());
+  for (const action of ['take', 'collect']) {
+    const controller = new AbortController();
+    const closed = Promise.withResolvers();
+    const rows = context.parallelize([1], 1).mapPartitions(function* () {
+      try {
+        controller.abort(new Error('enough'));
+        yield 1;
+        yield 2;
+      } finally {
+        closed.resolve();
+      }
+    });
+    const options = { signal: controller.signal };
+    await assert.rejects(action === 'take' ? rows.take(2, options) : rows.collect(options), /enough/);
+    await closed.promise;
+  }
+});
+
+test('flatMap switches between arrays, promised elements and custom iterators', async () => {
+  const custom = [0];
+  custom[Symbol.iterator] = function* () { yield 4; };
+  const inputs = [[1, Promise.resolve(2)], [], new Set([3]), custom, [5], Promise.resolve([6])];
+  const rows = flatMapRows(arrayRows(inputs), (items) => items, signal);
+  assert.deepEqual(await collect(rows), [1, 2, 3, 4, 5, 6]);
+});

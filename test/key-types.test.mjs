@@ -146,3 +146,16 @@ test('pair-preserving operations retain usable partitioners', async (t) => {
   const split = source.randomSplit([1, 1], 123);
   assert.equal((await Promise.all(split.map((rdd) => rdd.count()))).reduce((a, b) => a + b, 0n), 3n);
 });
+
+test('unusual arrays keep their identity as keys', async () => {
+  const context = new SparkContext(new SparkConf().setMaster('local[2]'));
+  try {
+    const withHole = [1, , 3];
+    const named = Object.assign([1, 2], { name: 'pair' });
+    const rows = [withHole, [1, undefined, 3], [1, undefined, 3], named, [1, 2], [1, 2], [1, [2]], [1, [2]]];
+    const counts = await context.parallelize(rows, 1).countByValue();
+    assert.deepEqual([...counts.values()], [1n, 2n, 1n, 2n, 2n]);
+  } finally {
+    await context.stop();
+  }
+});

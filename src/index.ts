@@ -1,3 +1,8 @@
+export type { IcebergCatalog, IcebergRowTable } from './iceberg-catalog.js';
+export type { SparkFileSystem, SparkOutputFile, StagedPart, StageWriter } from './file-system.js';
+export { s3FileSystem, type SparkS3Client } from './s3-file-system.js';
+export { hdfsFileSystem, type SparkHdfsClient } from './hdfs-file-system.js';
+export type { SparkTaskMetrics } from './task-metrics.js';
 export { SparkConf } from './conf.js';
 export { Broadcast } from './broadcast.js';
 export { DoubleAccumulator, LongAccumulator } from './accumulator.js';

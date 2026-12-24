@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -78,6 +78,13 @@ test('separate pipe directories link inputs and clean up after failures', {
   assert.deepEqual(await collect(pipePartition(items(), inspect, { separateWorkingDir: true }, signal)),
     ['file,file-link,folder,folder-link']);
   await symlink(join(directory, 'missing'), join(directory, 'broken-link'));
-  await assert.rejects(collect(pipePartition(items(), inspect, { separateWorkingDir: true }, signal)),
-    { code: 'ENOENT' });
+  assert.deepEqual(await collect(pipePartition(items(), inspect, { separateWorkingDir: true }, signal)),
+    ['broken-link,file,file-link,folder,folder-link']);
+  const temporary = join(directory, 'tasks');
+  const { TMPDIR } = process.env;
+  process.env.TMPDIR = temporary;
+  t.after(() => { if (TMPDIR === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = TMPDIR; });
+  await assert.rejects(collect(pipePartition(items(), [join(directory, 'missing')],
+    { separateWorkingDir: true }, signal)), { code: 'ENOENT' });
+  assert.deepEqual(await readdir(temporary), []);
 });

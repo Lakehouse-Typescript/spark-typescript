@@ -69,3 +69,8 @@ export function validateNonNegativePartitionCount(count: number): void {
   }
 }
 
+
+/** Returns the first row of a slice when rows are divided as evenly as possible. */
+export function sliceStart(length: bigint, slice: number, slices: number): bigint {
+  return length * BigInt(slice) / BigInt(slices);
+}

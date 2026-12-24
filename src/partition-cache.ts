@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { deserialize, serialize } from 'node:v8';
 import { collectAsync, waitWithSignal, type EvaluationContext } from './execution.js';
 import { SparkError } from './errors.js';
+import { requirePlainValue } from './shuffle-value.js';
 import { createOwnedTemporaryDirectory } from './temp-directory.js';
 
 type CacheBlock<T> =
@@ -13,7 +14,6 @@ type CacheBlock<T> =
 interface CacheEntry<T> {
   readonly result: Promise<CacheBlock<T>>;
   readonly signal: AbortSignal;
-  readonly owner: symbol | undefined;
 }
 
 /** Persists partitions on the driver, sharing in-flight computations. */
@@ -49,10 +49,13 @@ export class PartitionCache<T> {
       if (this.#closing !== undefined) return collectAsync(compute(), evaluation.signal);
       let entry = this.#entries.get(partitionId);
       if (entry === undefined) {
-        const result = this.#track(waitWithSignal(
-          collectAsync(compute(), evaluation.signal), evaluation.signal,
-        ).then((rows) => this.#store(partitionId, rows)));
-        entry = { result, signal: evaluation.signal, owner: evaluation.currentTaskOwner() };
+        const result = this.#track(evaluation.runInOwnSlot(async () => {
+          const rows = await waitWithSignal(
+            collectAsync(compute(), evaluation.signal), evaluation.signal,
+          );
+          return this.#store(partitionId, rows);
+        }));
+        entry = { result, signal: evaluation.signal };
         this.#entries.set(partitionId, entry);
         const created = entry;
         void result.catch(() => {
@@ -61,9 +64,7 @@ export class PartitionCache<T> {
       }
       let loaded = false;
       try {
-        const block = await evaluation.waitFor(
-          waitWithSignal(entry.result, evaluation.signal), entry.owner,
-        );
+        const block = await evaluation.waitFor(waitWithSignal(entry.result, evaluation.signal));
         loaded = true;
         const rows = block.kind === 'memory' ? block.rows :
           deserialize(await readFile(block.path, { signal: evaluation.signal })) as readonly T[];
@@ -74,8 +75,8 @@ export class PartitionCache<T> {
         if (this.#entries.get(partitionId) === entry) this.#entries.delete(partitionId);
         const missing = loaded && error !== null && typeof error === 'object' &&
           'code' in error && error.code === 'ENOENT';
+        // Another action's failure is its own. This action computes the partition again.
         if (entry.signal === evaluation.signal && !missing) throw error;
-        if (!missing && entry.signal !== evaluation.signal && !entry.signal.aborted) throw error;
       }
     }
   }
@@ -92,6 +93,7 @@ export class PartitionCache<T> {
       this.#memoryUsed += bytes.length;
       return { kind: 'memory', rows };
     }
+    requirePlainValue(rows);
     this.#directory ??= createOwnedTemporaryDirectory(this.#baseDirectory, 'spark-typescript-cache-');
     const directory = await this.#directory;
     const path = join(directory, `${partitionId}-${randomUUID()}.block`);

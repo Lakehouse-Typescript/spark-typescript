@@ -32,7 +32,7 @@ test('worker validates task plans and reports malformed requests', async (t) => 
       outputBigInt: true, numPartitions: 1 },
     { ...shuffle, numPartitions: 0 }, { ...shuffle, mapOutputs: [null] },
     { ...shuffle, mapOutputs: [{ endpoint: 'invalid', mapPartitionId: 0, attemptNumber: 0 }] },
-    { ...shuffle, mapOutputs: [{ endpoint: 'http://localhost/path', mapPartitionId: 0, attemptNumber: 0 }] },
+    { ...shuffle, mapOutputs: [{ endpoint: 'http://localhost/?query', mapPartitionId: 0, attemptNumber: 0 }] },
     { kind: 'cogroup', numPartitions: 1, reducePartitionId: 1, left: shuffle, right: shuffle },
     { kind: 'cogroup', numPartitions: 2, reducePartitionId: 0, left: shuffle, right: shuffle },
     { kind: 'union', parent: leaf, parentPartitionId: -1, outputPartitionId: 0 },

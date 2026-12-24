@@ -1,29 +1,53 @@
+import { scanKafkaPartition } from './kafka-source.js';
+import type { KafkaReadClient } from './kafka-partition.js';
+import type { ConnectorPartition } from './remote.js';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parseLocation, type SparkFileSystem } from './file-system.js';
 import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer, type ServerOptions as HttpsServerOptions } from 'node:https';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { availableParallelism } from 'node:os';
 import { deserialize, serialize } from 'node:v8';
+import { scanIcebergPartition, type IcebergCatalog } from './iceberg-catalog.js';
 import { SparkError, invalidArgument } from './errors.js';
-import { validateSampleFraction } from './sampling.js';
-import { INTERNAL_FACTORY_TOKEN } from './internal.js';
-import { createRemoteFunction, executeRemotePlan, withRemoteTaskScope } from './remote.js';
-import type {
-  RemoteBroadcastCapture,
-  RemoteFunctionDescriptor,
-  RemoteRDDPlan,
-  RemoteShuffleRDDSource,
-  RemoteShuffleOutputDescriptor,
-} from './remote.js';
-import { collectAsync, isPromiseLike, TaskContext } from './execution.js';
+import { isLoopbackHost } from './network.js';
+import type { RemoteBroadcastCapture } from './remote.js';
+import { broadcastKey, describeTaskFailure, failedTaskReply } from './remote-task.js';
+import { RemoteTaskThreads, type ThreadCall } from './remote-threads.js';
+import {
+  queuedPadding,
+  runningPadding,
+  taskContentType,
+  taskContextHeader,
+  taskQueuedHeader,
+  taskShuffleHeader,
+  validateShuffleBlockUpload,
+  validateWorkerContextId,
+  type RemoteShuffleBlockUpload,
+  type RemoteTaskRequest,
+} from './remote-validation.js';
+import { fetchShuffleBlock, shuffleBlockContentType } from './shuffle-fetch.js';
 import { ShuffleBlockStore, validateShuffleBlockAddress } from './shuffle-store.js';
 import type { ShuffleBlockAddress } from './shuffle-store.js';
-import { ShuffleFetchError } from './shuffle-fetch.js';
-import { SparkKeyMap } from './key-map.js';
-import { defaultPartition } from './pair-rdd.js';
-import { isLoopbackHost } from './network.js';
+
+const defaultFetchTimeoutMs = 30_000;
 
 export interface SparkWorkerServerOptions {
+  /** Delta table roots, keyed by the name used in workerTable. */
+  readonly deltaTables?: Readonly<Record<string, string>>;
+  /** Local Lance dataset roots, keyed by the name used in workerDataset. */
+  readonly lanceDatasets?: Readonly<Record<string, string>>;
+  /** Kafka clients owned by this worker, keyed by workerClient. */
+  readonly kafkaClients?: Readonly<Record<string, KafkaReadClient>>;
+  readonly icebergCatalogs?: Readonly<Record<string, IcebergCatalog>>;
+  /** Explicitly permit task uploads to private staging paths on these roots. */
+  readonly fileWriters?: Readonly<Record<string, Pick<SparkFileSystem, 'stagePart' | 'openStage'>>>;
+  /** Worker-local readers keyed by storage root. */
+  readonly fileSystems?: Readonly<Record<string, Pick<SparkFileSystem, 'read' | 'readRange'>>>;
   readonly host?: string;
   readonly advertisedHost?: string;
   readonly port?: number;
@@ -34,31 +58,24 @@ export interface SparkWorkerServerOptions {
   readonly tls?: HttpsServerOptions;
   readonly allowInsecureHttp?: boolean;
   readonly contextLeaseMs?: number;
+  /** How many tasks may run at the same time. Defaults to the number of CPUs, and at least 4. */
+  readonly maxConcurrentTasks?: number;
 }
 
-interface RemoteTaskRequest {
-  readonly contextId?: string;
-  readonly jobId: number;
-  readonly stageId: number;
-  readonly partitionId: number;
-  readonly attemptNumber: number;
-  readonly plan: RemoteRDDPlan;
-  readonly shuffleOutput?: RemoteShuffleOutputDescriptor;
+interface ActiveTask {
+  readonly contextId: string | undefined;
+  /** The shuffle whose map output the task writes. */
+  readonly shuffleId: string | undefined;
+  readonly completion: Promise<void>;
 }
 
 interface ContextLease {
   lastSeen: number;
-  readonly tasks: Map<AbortController, Promise<void>>;
   expiring?: Promise<void>;
 }
 
 interface RemoteBroadcastRequest extends RemoteBroadcastCapture {
   readonly value: unknown;
-}
-
-interface RemoteShuffleBlockUpload {
-  readonly address: ShuffleBlockAddress;
-  readonly records: readonly unknown[];
 }
 
 /** Runs authenticated TypeScript partition tasks for remote SparkContext instances. */
@@ -67,93 +84,106 @@ export class SparkWorkerServer {
   #closed = false;
   #closePromise: Promise<void> | undefined;
   readonly #server: Server;
+  readonly #uploads = new WeakMap<AbortSignal, import('./file-system.js').StageWriter>();
+  readonly #writers = new Map<string, Pick<SparkFileSystem, 'stagePart' | 'openStage'>>();
+  readonly #deltaTables = new Map<string, string>();
+  readonly #lanceDatasets = new Map<string, string>();
+  readonly #kafkaClients = new Map<string, KafkaReadClient>();
+  readonly #icebergCatalogs = new Map<string, IcebergCatalog>();
+  readonly #readers = new Map<string, Pick<SparkFileSystem, 'read' | 'readRange'>>();
+  readonly #streams = new WeakMap<AbortSignal, Map<number, AsyncIterator<Uint8Array>>>();
   readonly #shuffleStore: ShuffleBlockStore;
-  readonly #authToken: Buffer;
+  readonly #threads: RemoteTaskThreads;
+  readonly #authToken: string;
+  readonly #expectedToken: Buffer;
   readonly #maxRequestBytes: number;
   readonly #maxResponseBytes: number;
-  readonly #activeTasks = new Set<AbortController>();
-  readonly #taskCompletions = new Map<AbortController, Promise<void>>();
+  readonly #activeTasks = new Map<AbortController, ActiveTask>();
   readonly #contextLeases = new Map<string, ContextLease>();
   readonly #contextLeaseMs: number;
+  readonly #leaseCheckMs: number;
   #leaseTimer: NodeJS.Timeout | undefined;
-  readonly #broadcastValues = new Map<string, unknown>();
+  #lastLeaseCheck = performance.now();
+  /** Encoded broadcast uploads. Each task thread decodes its own copy. */
+  readonly #broadcasts = new Map<string, Buffer>();
   #completedTasks = 0;
   #broadcastUploadCount = 0;
 
-  private constructor(
-    server: Server,
-    shuffleStore: ShuffleBlockStore,
-    options: SparkWorkerServerOptions,
-  ) {
-    this.#server = server;
+  private constructor(options: SparkWorkerServerOptions, shuffleStore: ShuffleBlockStore) {
+    const handle = (request: IncomingMessage, response: ServerResponse): void => {
+      void this.#handleRequest(request, response).catch((error: unknown) => {
+        if (response.destroyed) return;
+        if (response.headersSent) response.destroy();
+        else sendError(response, 500, describeTaskFailure(error).message);
+      });
+    };
+    this.#server = options.tls === undefined
+      ? createServer(handle) : createHttpsServer(options.tls, handle);
+    for (const [root, writer] of Object.entries(options.fileWriters ?? {})) {
+      const { key, path } = parseLocation(root);
+      if (!key || path !== '/' || this.#writers.has(key) || (typeof writer?.stagePart !== 'function' && typeof writer?.openStage !== 'function')) {
+        throw invalidArgument('Expected a unique worker filesystem root and writer');
+      }
+      this.#writers.set(key, writer);
+    }
+    for (const [name, path] of Object.entries(options.deltaTables ?? {})) {
+      if (!name.trim() || !path.trim()) throw invalidArgument('Invalid worker Delta table');
+      this.#deltaTables.set(name, path);
+    }
+    for (const [name, path] of Object.entries(options.lanceDatasets ?? {})) {
+      if (!name.trim() || !path.trim()) throw invalidArgument('Invalid worker Lance dataset');
+      this.#lanceDatasets.set(name, path);
+    }
+    for (const [name, client] of Object.entries(options.kafkaClients ?? {})) {
+      if (!name.trim() || typeof client?.consumer !== 'function') throw invalidArgument('Invalid worker Kafka client');
+      this.#kafkaClients.set(name, client);
+    }
+    for (const [name, catalog] of Object.entries(options.icebergCatalogs ?? {})) {
+      if (!name.trim() || typeof catalog?.loadTable !== 'function') throw invalidArgument('Invalid worker Iceberg catalog');
+      this.#icebergCatalogs.set(name, catalog);
+    }
+    for (const [root, reader] of Object.entries(options.fileSystems ?? {})) {
+      const { key, path } = parseLocation(root);
+      if (!key || path !== '/' || this.#readers.has(key) || typeof reader?.read !== 'function') {
+        throw invalidArgument('Expected a unique worker filesystem root and reader');
+      }
+      this.#readers.set(key, reader);
+    }
     this.#shuffleStore = shuffleStore;
-    this.#authToken = Buffer.from(options.authToken);
+    this.#authToken = options.authToken.trim();
+    this.#expectedToken = Buffer.from(this.#authToken);
     this.#maxRequestBytes = options.maxRequestBytes ?? 64 * 1024 * 1024;
     this.#maxResponseBytes = options.maxResponseBytes ?? 64 * 1024 * 1024;
     this.#contextLeaseMs = options.contextLeaseMs ?? 120_000;
+    this.#leaseCheckMs =
+      Math.max(10, Math.min(30_000, Math.floor(this.#contextLeaseMs / 3)));
+    this.#threads = new RemoteTaskThreads(
+      options.maxConcurrentTasks ?? Math.max(4, availableParallelism()),
+      {
+        shuffleDirectory: shuffleStore.directory,
+        maxRequestBytes: this.#maxRequestBytes,
+        maxResponseBytes: this.#maxResponseBytes,
+      },
+      (call, signal) => this.#answerTask(call, signal),
+    );
   }
 
   static async start(options: SparkWorkerServerOptions): Promise<SparkWorkerServer> {
     validateOptions(options);
-    let worker: SparkWorkerServer;
-    const handle = (request: IncomingMessage, response: ServerResponse): void => {
-      void handleRequest(request, response, () => worker.#authToken, (controller, contextId) => {
-        if (worker.#closed) {
-          controller.abort(new SparkError('CONTEXT_STOPPED', 'Worker server is closing'));
-          return () => undefined;
-        }
-        const lease = contextId === undefined ? undefined : worker.#touchContext(contextId);
-        worker.#activeTasks.add(controller);
-        let finish!: () => void;
-        const completion = new Promise<void>((resolve) => { finish = resolve; });
-        worker.#taskCompletions.set(controller, completion);
-        lease?.tasks.set(controller, completion);
-        return () => {
-          worker.#activeTasks.delete(controller);
-          worker.#taskCompletions.delete(controller);
-          lease?.tasks.delete(controller);
-          finish();
-        };
-      }, () => {
-        worker.#completedTasks += 1;
-      },
-      (contextId, id, value) => {
-        worker.#touchContext(contextId);
-        worker.#broadcastValues.set(workerBroadcastKey(contextId, id), value);
-        worker.#broadcastUploadCount += 1;
-      },
-      (contextId, id) => {
-        const key = workerBroadcastKey(contextId, id);
-        if (!worker.#broadcastValues.has(key)) {
-          throw new SparkError('TASK_FAILED', `Broadcast ${id} is not available on this worker`);
-        }
-        return worker.#broadcastValues.get(key);
-      },
-      (contextId, id) => worker.#deleteBroadcasts(contextId, id),
-      (contextId) => { worker.#touchContext(contextId); },
-      (contextId) => worker.#releaseContext(contextId),
-      worker.#shuffleStore,
-      {
-        ...options,
-        maxRequestBytes: worker.#maxRequestBytes,
-        maxResponseBytes: worker.#maxResponseBytes,
-      }).catch(() => {
-        if (response.destroyed) return;
-        if (!response.headersSent) response.writeHead(500);
-        response.end();
-      });
-    };
-    const server = options.tls === undefined
-      ? createServer(handle) : createHttpsServer(options.tls, handle);
     const shuffleStore = await ShuffleBlockStore.create(options.shuffleDirectory);
-    worker = new SparkWorkerServer(server, shuffleStore, options);
-    const host = options.host ?? '127.0.0.1';
-    const port = options.port ?? 0;
+    let worker: SparkWorkerServer;
+    try {
+      worker = new SparkWorkerServer(options, shuffleStore);
+    } catch (error) {
+      await shuffleStore.close();
+      throw error;
+    }
+    const server = worker.#server;
     try {
       await new Promise<void>((resolve, reject) => {
         const onError = (error: Error): void => reject(error);
         server.once('error', onError);
-        server.listen(port, host, () => {
+        server.listen(options.port ?? 0, options.host ?? '127.0.0.1', () => {
           server.removeListener('error', onError);
           resolve();
         });
@@ -177,8 +207,8 @@ export class SparkWorkerServer {
           : bound.address),
     );
     worker.#url = `${options.tls === undefined ? 'http' : 'https'}://${urlHost}:${bound.port}`;
-    worker.#leaseTimer = setInterval(() => worker.#expireContexts(),
-      Math.max(10, Math.min(30_000, Math.floor(worker.#contextLeaseMs / 3))));
+    worker.#lastLeaseCheck = performance.now();
+    worker.#leaseTimer = setInterval(() => worker.#expireContexts(), worker.#leaseCheckMs);
     worker.#leaseTimer.unref();
     return worker;
   }
@@ -196,7 +226,7 @@ export class SparkWorkerServer {
   }
 
   get cachedBroadcastCount(): number {
-    return this.#broadcastValues.size;
+    return this.#broadcasts.size;
   }
 
   get broadcastUploadCount(): number {
@@ -207,7 +237,7 @@ export class SparkWorkerServer {
     validateWorkerContextId(contextId);
     let lease = this.#contextLeases.get(contextId);
     if (lease === undefined) {
-      lease = { lastSeen: Date.now(), tasks: new Map() };
+      lease = { lastSeen: Date.now() };
       this.#contextLeases.set(contextId, lease);
     }
     if (lease.expiring !== undefined) {
@@ -218,30 +248,39 @@ export class SparkWorkerServer {
   }
 
   #deleteBroadcasts(contextId: string, id?: number): void {
-    if (id !== undefined) {
-      this.#broadcastValues.delete(workerBroadcastKey(contextId, id));
-      return;
-    }
     const prefix = `${contextId}:`;
-    for (const key of this.#broadcastValues.keys()) {
-      if (key.startsWith(prefix)) this.#broadcastValues.delete(key);
+    for (const key of this.#broadcasts.keys()) {
+      if (id === undefined ? key.startsWith(prefix) : key === broadcastKey(contextId, id)) {
+        this.#broadcasts.delete(key);
+        this.#threads.forgetBroadcast(contextId, Number(key.slice(prefix.length)));
+      }
     }
+  }
+
+  /** Cancels matching tasks and waits until they no longer write any files. */
+  async #cancelTasks(
+    matches: (task: ActiveTask) => boolean,
+    reason: string,
+  ): Promise<void> {
+    const cancelled = [...this.#activeTasks].filter(([, task]) => matches(task));
+    for (const [controller] of cancelled) {
+      controller.abort(new SparkError('CONTEXT_STOPPED', reason));
+    }
+    await Promise.all(cancelled.map(([, { completion }]) => completion));
   }
 
   #releaseContext(contextId: string): Promise<void> {
     validateWorkerContextId(contextId);
     let lease = this.#contextLeases.get(contextId);
     if (lease === undefined) {
-      lease = { lastSeen: 0, tasks: new Map() };
+      lease = { lastSeen: 0 };
       this.#contextLeases.set(contextId, lease);
     }
     if (lease.expiring !== undefined) return lease.expiring;
     const current = lease;
     const pending = (async () => {
-      for (const task of current.tasks.keys()) {
-        task.abort(new SparkError('CONTEXT_STOPPED', 'Worker context lease expired'));
-      }
-      await Promise.all(current.tasks.values());
+      await this.#cancelTasks((task) => task.contextId === contextId, 'Worker context was released');
+      await this.#threads.release(contextId);
       await this.#shuffleStore.deleteContext(contextId);
       this.#deleteBroadcasts(contextId);
     })();
@@ -256,9 +295,15 @@ export class SparkWorkerServer {
   }
 
   #expireContexts(): void {
+    const now = performance.now();
+    const delayed = now - this.#lastLeaseCheck > 2 * this.#leaseCheckMs;
+    this.#lastLeaseCheck = now;
+    const running = new Set([...this.#activeTasks.values()].map(({ contextId }) => contextId));
     const cutoff = Date.now() - this.#contextLeaseMs;
     for (const [id, lease] of this.#contextLeases) {
-      if (lease.lastSeen <= cutoff && lease.expiring === undefined) {
+      // After a pause of this process, heartbeats may be waiting to be read.
+      if (delayed) lease.lastSeen = Math.max(lease.lastSeen, cutoff + this.#leaseCheckMs);
+      if (lease.lastSeen <= cutoff && lease.expiring === undefined && !running.has(id)) {
         void this.#releaseContext(id).catch(() => undefined);
       }
     }
@@ -269,139 +314,147 @@ export class SparkWorkerServer {
     this.#closed = true;
     if (this.#leaseTimer !== undefined) clearInterval(this.#leaseTimer);
     this.#closePromise = Promise.resolve().then(() => this.#finishClose());
-    for (const task of this.#activeTasks) {
-      task.abort(new SparkError('CONTEXT_STOPPED', 'Worker server is closing'));
-    }
     return this.#closePromise;
   }
 
   async #finishClose(): Promise<void> {
+    const cancelled = this.#cancelTasks(() => true, 'Worker server is closing');
     const closed = new Promise<void>((resolve, reject) => {
       this.#server.close((error) => error === undefined ? resolve() : reject(error));
     });
     this.#server.closeAllConnections();
     await closed;
-    await Promise.all(this.#taskCompletions.values());
+    await cancelled;
     await Promise.allSettled([...this.#contextLeases.values()].flatMap((lease) =>
       lease.expiring === undefined ? [] : [lease.expiring]));
+    await this.#threads.close();
     this.#contextLeases.clear();
-    this.#broadcastValues.clear();
+    this.#broadcasts.clear();
     await this.#shuffleStore.close();
   }
-}
 
-async function handleRequest(
-  request: IncomingMessage,
-  response: ServerResponse,
-  getToken: () => Buffer | undefined,
-  registerTask: (controller: AbortController, contextId?: string) => () => void,
-  recordCompletion: () => void,
-  storeBroadcast: (contextId: string, id: number, value: unknown) => void,
-  getBroadcast: (contextId: string, id: number) => unknown,
-  deleteBroadcasts: (contextId: string, id?: number) => void,
-  touchContext: (contextId: string) => void,
-  releaseContext: (contextId: string) => Promise<void>,
-  shuffleStore: ShuffleBlockStore,
-  options: SparkWorkerServerOptions,
-): Promise<void> {
-  const url = new URL(request.url ?? '/', 'http://worker.local');
-  if (request.method === 'GET' && url.pathname === '/health' && url.search.length === 0) {
-    response.writeHead(200, { 'content-type': 'application/json' });
-    response.end('{"status":"ok"}');
-    return;
-  }
-
-  const contextMatch = /^\/v1\/contexts\/([A-Za-z0-9_-]{1,128})$/u.exec(url.pathname);
-  if ((request.method === 'PUT' || request.method === 'DELETE') &&
-    contextMatch !== null && url.search.length === 0) {
-    if (!isAuthorizedRequest(request, getToken)) {
+  async #handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const target = request.url ?? '/';
+    const url = URL.canParse(target, 'http://worker.local')
+      ? new URL(target, 'http://worker.local') : undefined;
+    const route = url === undefined || url.search.length > 0
+      ? '' : `${request.method} ${url.pathname}`;
+    if (route === 'GET /health') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"status":"ok"}');
+      return;
+    }
+    const handler = this.#findRoute(route, request, response);
+    if (handler === undefined) {
       request.resume();
-      response.writeHead(401);
+      response.writeHead(404);
       response.end();
       return;
     }
-    try {
-      if (request.method === 'PUT') touchContext(contextMatch[1]!);
-      else await releaseContext(contextMatch[1]!);
-    } catch (error) {
-      sendError(response, 409, error instanceof Error ? error.message : String(error));
+    if (!authorized(request, this.#expectedToken)) {
+      request.resume();
+      sendError(response, 401, 'The authentication token does not match this worker');
       return;
     }
-    response.writeHead(204);
-    response.end();
-    return;
+    await handler();
   }
 
-  if (request.method === 'PUT' && url.pathname === '/v1/broadcasts' &&
-    url.search.length === 0) {
-    if (!isAuthorizedRequest(request, getToken)) {
-      request.resume();
-      response.writeHead(401);
-      response.end();
-      return;
+  #findRoute(
+    route: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): (() => Promise<void>) | undefined {
+    if (route === 'POST /v1/tasks') {
+      return () => this.#withBody(request, response, (body) =>
+        this.#runTask(request, response, body));
     }
+    if (route === 'PUT /v1/broadcasts') {
+      return () => this.#withBody(request, response, (body) =>
+        this.#storeBroadcast(response, body));
+    }
+    if (route === 'PUT /v1/shuffles') {
+      return () => this.#withBody(request, response, (body) =>
+        this.#storeShuffleBlock(response, body));
+    }
+    const context = /^(PUT|DELETE) \/v1\/contexts\/([A-Za-z0-9_-]{1,128})$/u.exec(route);
+    if (context !== null) {
+      return () => reply(response, 409, async () => {
+        if (context[1] === 'PUT') this.#touchContext(context[2]!);
+        else await this.#releaseContext(context[2]!);
+      });
+    }
+    const block =
+      /^GET \/v1\/shuffles\/([^/]+)\/([^/]+)\/(\d+)\/(\d+)\/(\d+)(?:\/(\d+))?$/u.exec(route);
+    if (block !== null) return () => this.#sendShuffleBlock(response, block);
+    const shuffle = /^DELETE \/v1\/shuffles\/([^/]+)\/([^/]+)$/u.exec(route);
+    if (shuffle !== null) {
+      return () => reply(response, 400, async () => {
+        const contextId = decodeURIComponent(shuffle[1]!);
+        const shuffleId = decodeURIComponent(shuffle[2]!);
+        // A map task that is still being cancelled could recreate the files.
+        await this.#cancelTasks(
+          (task) => task.contextId === contextId && task.shuffleId === shuffleId,
+          'Shuffle was deleted',
+        );
+        await this.#shuffleStore.deleteShuffle(contextId, shuffleId);
+      });
+    }
+    const broadcast = /^DELETE \/v1\/broadcasts\/([^/]+)(?:\/(\d+))?$/u.exec(route);
+    if (broadcast !== null) {
+      return () => reply(response, 400, () => {
+        const id = broadcast[2] === undefined ? undefined : Number(broadcast[2]);
+        if (id !== undefined && !Number.isSafeInteger(id)) {
+          throw invalidArgument('Broadcast identifier is invalid');
+        }
+        this.#deleteBroadcasts(decodeURIComponent(broadcast[1]!), id);
+      });
+    }
+    return undefined;
+  }
+
+  async #withBody(
+    request: IncomingMessage,
+    response: ServerResponse,
+    use: (body: Buffer) => Promise<void>,
+  ): Promise<void> {
     let body: Buffer;
     try {
-      body = await readRequestBody(request, options.maxRequestBytes ?? 64 * 1024 * 1024);
+      body = await readRequestBody(request, this.#maxRequestBytes);
     } catch (error) {
-      sendError(response, 413, error instanceof Error ? error.message : String(error));
+      sendError(response, 413, describeTaskFailure(error).message);
       return;
     }
-    try {
+    await use(body);
+  }
+
+  #storeBroadcast(response: ServerResponse, body: Buffer): Promise<void> {
+    return reply(response, 400, () => {
       const broadcast = deserialize(body) as RemoteBroadcastRequest;
       validateBroadcastRequest(broadcast);
-      storeBroadcast(broadcast.contextId, broadcast.id, broadcast.value);
-    } catch (error) {
-      sendError(response, 400, error instanceof Error ? error.message : String(error));
-      return;
-    }
-    response.writeHead(204);
-    response.end();
-    return;
+      this.#touchContext(broadcast.contextId);
+      this.#broadcasts.set(broadcastKey(broadcast.contextId, broadcast.id), body);
+      this.#threads.forgetBroadcast(broadcast.contextId, broadcast.id);
+      this.#broadcastUploadCount += 1;
+    });
   }
 
-  if (request.method === 'PUT' && url.pathname === '/v1/shuffles' &&
-    url.search.length === 0) {
-    if (!isAuthorizedRequest(request, getToken)) {
-      request.resume();
-      response.writeHead(401);
-      response.end();
-      return;
-    }
-    let body: Buffer;
+  async #storeShuffleBlock(response: ServerResponse, body: Buffer): Promise<void> {
+    let block: RemoteShuffleBlockUpload;
     try {
-      body = await readRequestBody(request, options.maxRequestBytes ?? 64 * 1024 * 1024);
-    } catch (error) {
-      sendError(response, 413, error instanceof Error ? error.message : String(error));
-      return;
-    }
-    try {
-      const block = deserialize(body) as RemoteShuffleBlockUpload;
+      block = deserialize(body) as RemoteShuffleBlockUpload;
       validateShuffleBlockUpload(block);
-      touchContext(block.address.contextId);
-      await shuffleStore.write(block.address, body);
+      this.#touchContext(block.address.contextId);
     } catch (error) {
-      const status = error instanceof SparkError && error.code === 'INVALID_ARGUMENT'
-        ? 400
-        : 500;
-      sendError(response, status, error instanceof Error ? error.message : String(error));
+      sendError(response, error instanceof SparkError ? 400 : 500,
+        describeTaskFailure(error).message);
       return;
     }
-    response.writeHead(204);
-    response.end();
-    return;
+    await reply(response, 500, () => this.#shuffleStore.write(block.address, body));
   }
 
-  if (request.method === 'GET' && url.search.length === 0) {
-    const match = /^\/v1\/shuffles\/([^/]+)\/([^/]+)\/(\d+)\/(\d+)\/(\d+)(?:\/(\d+))?$/u
-      .exec(url.pathname);
-    if (match !== null) {
-      if (!isAuthorizedRequest(request, getToken)) {
-        request.resume();
-        response.writeHead(401);
-        response.end();
-        return;
-      }
+  async #sendShuffleBlock(response: ServerResponse, match: RegExpExecArray): Promise<void> {
+    let block: Buffer | undefined;
+    try {
       const address = {
         contextId: decodeURIComponent(match[1]!),
         shuffleId: decodeURIComponent(match[2]!),
@@ -410,213 +463,257 @@ async function handleRequest(
         reducePartitionId: Number(match[5]),
         ...(match[6] === undefined ? {} : { chunkIndex: Number(match[6]) }),
       } satisfies ShuffleBlockAddress;
-      let block: Buffer | undefined;
-      try {
-        validateShuffleBlockAddress(address);
-        touchContext(address.contextId);
-        block = await shuffleStore.read(address);
-      } catch (error) {
-        sendError(response, 400, error instanceof Error ? error.message : String(error));
-        return;
-      }
-      if (block === undefined) {
-        response.writeHead(404);
-        response.end();
-        return;
-      }
-      if (block.byteLength > (options.maxResponseBytes ?? 64 * 1024 * 1024)) {
-        sendError(response, 413, 'Shuffle block exceeds the configured response byte limit');
-        return;
-      }
-      response.writeHead(200, {
-        'content-type': 'application/vnd.spark-typescript.shuffle-block',
-      });
-      response.end(block);
+      validateShuffleBlockAddress(address);
+      this.#touchContext(address.contextId);
+      block = await this.#shuffleStore.read(address);
+    } catch (error) {
+      sendError(response, 400, describeTaskFailure(error).message);
       return;
     }
-  }
-
-  if (request.method === 'DELETE' && url.search.length === 0) {
-    const match = /^\/v1\/shuffles\/([^/]+)\/([^/]+)$/u.exec(url.pathname);
-    if (match !== null) {
-      if (!isAuthorizedRequest(request, getToken)) {
-        request.resume();
-        response.writeHead(401);
-        response.end();
-        return;
-      }
-      try {
-        await shuffleStore.deleteShuffle(
-          decodeURIComponent(match[1]!),
-          decodeURIComponent(match[2]!),
-        );
-      } catch (error) {
-        sendError(response, 400, error instanceof Error ? error.message : String(error));
-        return;
-      }
-      response.writeHead(204);
+    if (block === undefined) {
+      response.writeHead(404);
       response.end();
       return;
     }
-  }
-
-  if (request.method === 'DELETE' && url.search.length === 0) {
-    const match = /^\/v1\/broadcasts\/([^/]+)(?:\/(\d+))?$/u.exec(url.pathname);
-    if (match !== null) {
-      if (!isAuthorizedRequest(request, getToken)) {
-        request.resume();
-        response.writeHead(401);
-        response.end();
-        return;
-      }
-      let contextId: string;
-      try {
-        contextId = decodeURIComponent(match[1]!);
-      } catch {
-        sendError(response, 400, 'Broadcast context identifier is invalid');
-        return;
-      }
-      const id = match[2] === undefined ? undefined : Number(match[2]);
-      if (contextId.length === 0 ||
-        (id !== undefined && !Number.isSafeInteger(id))) {
-        sendError(response, 400, 'Broadcast identifier is invalid');
-        return;
-      }
-      deleteBroadcasts(contextId, id);
-      response.writeHead(204);
-      response.end();
+    if (block.byteLength > this.#maxResponseBytes) {
+      sendError(response, 413, 'Shuffle block exceeds the configured response byte limit');
       return;
     }
+    response.writeHead(200, { 'content-type': shuffleBlockContentType });
+    response.end(block);
   }
 
-  if (request.method !== 'POST' || url.pathname !== '/v1/tasks' ||
-    url.search.length > 0) {
-    request.resume();
-    response.writeHead(404);
-    response.end();
-    return;
-  }
-  if (!isAuthorizedRequest(request, getToken)) {
-    request.resume();
-    response.writeHead(401);
-    response.end();
-    return;
-  }
-
-  let body: Buffer;
-  try {
-    body = await readRequestBody(request, options.maxRequestBytes ?? 64 * 1024 * 1024);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    sendError(response, 413, message);
-    return;
-  }
-
-  let task: RemoteTaskRequest;
-  try {
-    task = deserialize(body) as RemoteTaskRequest;
-    validateTaskRequest(task);
-  } catch (error) {
-    sendError(response, 400, error instanceof Error ? error.message : String(error));
-    return;
-  }
-
-  const controller = new AbortController();
-  const unregister = registerTask(controller, task.contextId ?? task.shuffleOutput?.contextId);
-  if (request.aborted || response.destroyed) {
-    controller.abort(new Error('Client disconnected'));
-  } else {
-    request.once('aborted', () => controller.abort(new Error('Client disconnected')));
-    response.once('close', () => {
+  async #runTask(
+    request: IncomingMessage,
+    response: ServerResponse,
+    body: Buffer,
+  ): Promise<void> {
+    const controller = new AbortController();
+    let contextId: string | undefined;
+    let finish: () => void;
+    try {
+      const owner = taskOwner(request, body);
+      contextId = owner.contextId;
+      if (contextId !== undefined) this.#touchContext(contextId);
+      if (this.#closed) throw new SparkError('CONTEXT_STOPPED', 'Worker server is closing');
+      const completion = new Promise<void>((resolve) => { finish = resolve; });
+      this.#activeTasks.set(controller, { ...owner, completion });
+    } catch (error) {
+      const stopped = error instanceof SparkError && error.code === 'CONTEXT_STOPPED';
+      sendError(response, stopped ? 503 : 400, describeTaskFailure(error).message);
+      return;
+    }
+    const disconnect = (): void => {
       if (!response.writableEnded) controller.abort(new Error('Client disconnected'));
+    };
+    response.once('close', disconnect);
+    if (response.destroyed) disconnect();
+    // HTTP clients give up on a response that stays silent for minutes.
+    let paddingByte = runningPadding;
+    const pad = (): void => {
+      if (!response.headersSent) {
+        response.writeHead(200, {
+          'content-type': taskContentType,
+          ...(paddingByte === queuedPadding ? { [taskQueuedHeader]: '1' } : {}),
+        });
+      }
+      response.write(Buffer.of(paddingByte));
+    };
+    const padding = setInterval(pad, Math.min(20_000, this.#leaseCheckMs));
+    try {
+      // The driver learns when the task starts, because waiting for a thread
+      // does not count against the task's deadline.
+      const result = await this.#threads.run(contextId ?? '', body, controller.signal, (queued) => {
+        paddingByte = queued ? queuedPadding : runningPadding;
+        pad();
+      }).finally(async () => {
+        // Close failed writers before the driver can retry or remove the staging directory.
+        const upload = this.#uploads.get(controller.signal);
+        this.#uploads.delete(controller.signal);
+        if (upload) await upload.abort().catch(error => process.emitWarning('Upload abort failed: ' + error));
+      });
+      controller.signal.throwIfAborted();
+      if (response.headersSent && typeof result.body === 'string') {
+        response.end(failedTaskReply(new SparkError('INVALID_ARGUMENT', result.body)).body);
+      } else if (typeof result.body === 'string') {
+        sendError(response, result.status, result.body);
+      } else {
+        if (!response.headersSent) {
+          response.writeHead(result.status, { 'content-type': taskContentType });
+        }
+        response.end(result.body);
+        if (result.status === 200) this.#completedTasks += 1;
+      }
+    } catch (error) {
+      if (response.destroyed) return;
+      const { body: failure } = failedTaskReply(controller.signal.aborted
+        ? controller.signal.reason : error);
+      if (response.headersSent) response.end(failure);
+      else if (controller.signal.aborted) {
+        sendError(response, 503, describeTaskFailure(controller.signal.reason).message);
+      } else {
+        response.writeHead(500, { 'content-type': taskContentType });
+        response.end(failure);
+      }
+    } finally {
+      clearInterval(padding);
+      const streams = this.#streams.get(controller.signal);
+      this.#streams.delete(controller.signal);
+      if (streams) {
+        await Promise.allSettled([...streams.values()].map(async stream => stream.return?.()));
+      }
+      if (controller.signal.aborted) await this.#deleteOutput(body).catch(() => undefined);
+      // A long-running task is active for its entire lifetime, including stream cleanup.
+      const lease = contextId === undefined ? undefined : this.#contextLeases.get(contextId);
+      if (lease && !lease.expiring) lease.lastSeen = Date.now();
+      this.#activeTasks.delete(controller);
+      finish!();
+    }
+  }
+
+  /** Removes what a cancelled map task has written so far. */
+  async #deleteOutput(body: Buffer): Promise<void> {
+    const { shuffleOutput, partitionId, attemptNumber } = deserialize(body) as RemoteTaskRequest;
+    if (shuffleOutput === undefined) return;
+    await this.#shuffleStore.deleteMapOutput({
+      contextId: shuffleOutput.contextId,
+      shuffleId: shuffleOutput.shuffleId,
+      mapPartitionId: partitionId,
+      attemptNumber,
+      reducePartitionId: 0,
     });
   }
 
-  try {
-    const context = TaskContext._create(INTERNAL_FACTORY_TOKEN, {
-      jobId: task.jobId,
-      stageId: task.stageId,
-      partitionId: task.partitionId,
-      attemptNumber: task.attemptNumber,
-      signal: controller.signal,
-    });
-    const taskResult = await TaskContext.run(context, () => withRemoteTaskScope(async () => {
-      const values = await executeRemotePlan(
-        task.plan,
-        task.plan.source.kind === 'parallelized' ? 0 : task.partitionId,
-        task.partitionId,
-        controller.signal,
-        getBroadcast,
-        (source, signal) => readShufflePartition(
-          source,
-          signal,
-          options.authToken,
-          options.maxResponseBytes ?? 64 * 1024 * 1024,
-        ),
-        shuffleStore,
-      );
-      if (task.shuffleOutput !== undefined) {
-        const shuffleResult = await writeShufflePartitions(
-          task,
-          values,
-          shuffleStore,
-          getBroadcast,
-          options.maxRequestBytes ?? 64 * 1024 * 1024,
-          options.maxResponseBytes ?? 64 * 1024 * 1024,
-          controller.signal,
-        );
-        return {
-          result: task.shuffleOutput.partitionMode === 'roundRobin'
-            ? [shuffleResult.recordCount]
-            : [],
-          blockCounts: shuffleResult.blockCounts,
-        };
+  async *#connectorPages(source: ConnectorPartition, signal: AbortSignal) {
+    let page: unknown[] = [];
+    let target = 1;
+    const rows = source.kind === 'delta'
+      ? (await import('./delta-source.js')).scanDeltaPartition(source, this.#deltaTables, signal)
+      : source.kind === 'lance'
+      ? (await import('./lance-source.js')).scanLancePartition(source, this.#lanceDatasets, signal)
+      : source.kind === 'kafka'
+      ? scanKafkaPartition(source, this.#kafkaClients, signal)
+      : scanIcebergPartition(source, this.#icebergCatalogs, signal);
+    for await (const row of rows) {
+      page.push(row);
+      if (page.length === target) {
+        yield serialize(page);
+        target = Math.min(128, target * 2);
+        page = [];
       }
-      return { result: await collectAsync(values, controller.signal) };
-    }));
-    controller.signal.throwIfAborted();
-    const payload = serialize({
-      ok: true,
-      result: taskResult.result,
-      ...(taskResult.blockCounts === undefined ? {} : { blockCounts: taskResult.blockCounts }),
-      accumulatorUpdates: context._getRemoteAccumulatorUpdates(),
-    });
-    if (payload.byteLength > (options.maxResponseBytes ?? 64 * 1024 * 1024)) {
-      sendError(response, 413, 'Worker response exceeds the configured byte limit');
-      return;
     }
-    response.writeHead(200, { 'content-type': 'application/vnd.spark-typescript.task' });
-    response.end(payload);
-    recordCompletion();
-  } catch (error) {
-    if (response.destroyed) return;
-    if (controller.signal.aborted) {
-      response.writeHead(503);
-      response.end();
-      return;
+    if (page.length) yield serialize(page);
+  }
+
+  async #answerTask(call: ThreadCall, signal: AbortSignal): Promise<Uint8Array | undefined> {
+    if (call.kind === 'writeUpload' || call.kind === 'finishUpload') {
+      signal.throwIfAborted();
+      const upload = this.#uploads.get(signal);
+      if (!upload) throw invalidArgument('Worker upload is not open');
+      if (call.kind === 'writeUpload') await upload.write(call.bytes);
+      else {
+        await upload.finish();
+        this.#uploads.delete(signal);
+      }
+      return undefined;
     }
-    const payload = serialize({
-      ok: false,
-      error: {
-        name: error instanceof Error ? error.name : 'Error',
-        message: error instanceof Error ? error.message : String(error),
-        code: error instanceof SparkError ? error.code : undefined,
-        ...(error instanceof ShuffleFetchError ? { shuffleFetch: error.failure } : {}),
-      },
-    });
-    response.writeHead(500, { 'content-type': 'application/vnd.spark-typescript.task' });
-    response.end(payload);
-  } finally {
-    unregister();
+    if (call.kind === 'upload' || call.kind === 'beginUpload') {
+      signal.throwIfAborted();
+      const { key, path } = parseLocation(call.uri);
+      const writer = key ? this.#writers.get(key) : undefined;
+      if (!writer || !path || !/\/\.spark-tasks-[a-f0-9-]{36}$/.test(path) ||
+        !/^[a-f0-9-]{36}$/.test(call.attempt)) throw invalidArgument('Invalid or unregistered worker writer for ' + key);
+      if (call.kind === 'beginUpload') {
+        if (!writer.openStage) return undefined;
+        const upload = await writer.openStage(path + '/' + call.attempt, signal);
+        if (signal.aborted) { await upload.abort(); signal.throwIfAborted(); }
+        this.#uploads.set(signal, upload);
+        return Uint8Array.of(1);
+      }
+      if (!writer.stagePart) throw invalidArgument('Expected a streaming worker upload');
+      const file = join(this.#shuffleStore.directory, 'output-' + call.attempt);
+      await writer.stagePart(path + '/' + call.attempt, {
+        name: call.attempt, size: (await stat(file)).size, open: () => createReadStream(file),
+      }, signal);
+      return undefined;
+    }
+    if (call.kind === 'file' || call.kind === 'connector') {
+      signal.throwIfAborted();
+      const streams = this.#streams.get(signal) ?? new Map<number, AsyncIterator<Uint8Array>>();
+      this.#streams.set(signal, streams);
+      let stream = streams.get(call.id);
+      if (call.close) {
+        streams.delete(call.id);
+        await stream?.return?.();
+        return undefined;
+      }
+      if (!stream && call.kind === 'connector') {
+        if (!call.source) throw invalidArgument('Missing connector partition');
+        stream = this.#connectorPages(call.source, signal);
+        streams.set(call.id, stream);
+      } else if (!stream && call.kind === 'file') {
+        const { key, path } = parseLocation(call.uri);
+        const reader = key && this.#readers.get(key);
+        if (!reader || !path) throw invalidArgument('Register a worker reader for ' + key);
+        if (call.range && !reader.readRange) throw invalidArgument('Worker reader requires range support');
+        const input = call.range ? reader.readRange!(path, ...call.range, signal) : reader.read(path, signal);
+        stream = input[Symbol.asyncIterator]();
+        streams.set(call.id, stream);
+      }
+      if (!stream) throw invalidArgument('Missing worker input stream');
+      const chunk = await stream.next();
+      if (chunk.done) { streams.delete(call.id); return undefined; }
+      return new Uint8Array(chunk.value);
+    }
+    if (call.kind === 'broadcast') {
+      return this.#broadcasts.get(broadcastKey(call.contextId, call.id));
+    }
+    const { source, mapOutput, partition, chunkIndex } = call.request;
+    return fetchShuffleBlock({
+      endpoint: mapOutput.endpoint,
+      contextId: source.contextId,
+      shuffleId: source.shuffleId,
+      mapPartitionId: mapOutput.mapPartitionId,
+      attemptNumber: mapOutput.attemptNumber,
+      partition,
+      chunkIndex,
+      timeoutMs: source.fetchTimeoutMs ?? defaultFetchTimeoutMs,
+      maximumBytes: this.#maxResponseBytes,
+      authToken: this.#authToken,
+    }, signal);
   }
 }
 
-function isAuthorizedRequest(
+/** Reads which driver and shuffle a task belongs to. */
+function taskOwner(
   request: IncomingMessage,
-  getToken: () => Buffer | undefined,
-): boolean {
-  const expectedToken = getToken();
-  return expectedToken !== undefined && authorized(request, expectedToken);
+  body: Buffer,
+): Pick<ActiveTask, 'contextId' | 'shuffleId'> {
+  const contextId = request.headers[taskContextHeader];
+  if (typeof contextId === 'string') {
+    const shuffleId = request.headers[taskShuffleHeader];
+    return { contextId, shuffleId: typeof shuffleId === 'string' ? shuffleId : undefined };
+  }
+  const task = deserialize(body) as RemoteTaskRequest | null;
+  return {
+    contextId: task?.contextId ?? task?.shuffleOutput?.contextId,
+    shuffleId: task?.shuffleOutput?.shuffleId,
+  };
+}
+
+async function reply(
+  response: ServerResponse,
+  failureStatus: number,
+  action: () => void | Promise<void>,
+): Promise<void> {
+  try {
+    await action();
+  } catch (error) {
+    sendError(response, failureStatus, describeTaskFailure(error).message);
+    return;
+  }
+  response.writeHead(204);
+  response.end();
 }
 
 function validateBroadcastRequest(value: RemoteBroadcastRequest): void {
@@ -625,286 +722,6 @@ function validateBroadcastRequest(value: RemoteBroadcastRequest): void {
     value.contextId.length === 0 || value.contextId.length > 128 ||
     !Number.isSafeInteger(value.id) || value.id < 0 || !('value' in value)) {
     throw invalidArgument('Remote broadcast request is invalid');
-  }
-}
-
-function validateShuffleBlockUpload(value: RemoteShuffleBlockUpload): void {
-  if (value === null || typeof value !== 'object' ||
-    !Array.isArray(value.records)) {
-    throw invalidArgument('Remote shuffle block upload is invalid');
-  }
-  validateShuffleBlockAddress(value.address);
-}
-
-async function writeShufflePartitions(
-  task: RemoteTaskRequest,
-  values: AsyncIterable<unknown>,
-  shuffleStore: ShuffleBlockStore,
-  getBroadcast: (contextId: string, id: number) => unknown,
-  maxRequestBytes: number,
-  maxResponseBytes: number,
-  signal: AbortSignal,
-): Promise<{ readonly blockCounts: readonly number[]; readonly recordCount: number }> {
-  const output = task.shuffleOutput;
-  if (output === undefined) return { blockCounts: [], recordCount: 0 };
-  const partitioner = output.partitioner === undefined
-    ? undefined
-    : createRemoteFunction(output.partitioner, getBroadcast);
-  const mapSideCombine = output.mapSideCombine;
-  const createCombiner = mapSideCombine === undefined
-    ? undefined
-    : createRemoteFunction(mapSideCombine.createCombiner, getBroadcast);
-  const mergeValue = mapSideCombine === undefined
-    ? undefined
-    : createRemoteFunction(mapSideCombine.mergeValue, getBroadcast);
-  const buckets = new Map<number, unknown[]>();
-  const combiners = mapSideCombine === undefined
-    ? undefined
-    : Array.from({ length: output.numPartitions }, () => new SparkKeyMap<unknown, unknown>());
-  const blockCounts = Array.from({ length: output.numPartitions }, () => 0);
-  const maxBufferedBytes = Math.max(1, Math.min(
-    output.maxBufferedBytes ?? 1024 * 1024,
-    maxRequestBytes,
-    maxResponseBytes,
-  ));
-  let bufferedBytes = 0;
-  let recordCount = 0;
-  let nextRoundRobinPartition = task.partitionId % output.numPartitions;
-  const flushBuckets = async (): Promise<void> => {
-    for (const [reducePartitionId, records] of buckets) {
-      if (records.length === 0) continue;
-      signal.throwIfAborted();
-      const chunkIndex = blockCounts[reducePartitionId]!;
-      const address: ShuffleBlockAddress = {
-        contextId: output.contextId,
-        shuffleId: output.shuffleId,
-        mapPartitionId: task.partitionId,
-        attemptNumber: task.attemptNumber,
-        reducePartitionId,
-        chunkIndex,
-      };
-      const body = serialize({ address, records });
-      if (body.byteLength > maxRequestBytes || body.byteLength > maxResponseBytes) {
-        throw new SparkError(
-          'INVALID_ARGUMENT',
-          'Remote shuffle block exceeds the configured worker byte limit',
-        );
-      }
-      await shuffleStore.write(address, body);
-      blockCounts[reducePartitionId] = chunkIndex + 1;
-    }
-    buckets.clear();
-    bufferedBytes = 0;
-  };
-  const addRecord = (target: number, value: unknown, size: number): void => {
-    let records = buckets.get(target);
-    if (records === undefined) {
-      records = [];
-      buckets.set(target, records);
-    }
-    records.push(value);
-    bufferedBytes += size;
-  };
-  const appendValues = async (): Promise<void> => {
-    if (combiners === undefined) {
-      for await (const value of values) {
-        signal.throwIfAborted();
-        const target = output.partitionMode === 'roundRobin'
-          ? nextRoundRobinPartition
-          : await getTarget(value);
-        if (output.partitionMode === 'roundRobin') {
-          nextRoundRobinPartition = (nextRoundRobinPartition + 1) % output.numPartitions;
-        }
-        const size = serialize(value).byteLength + 64;
-        if (bufferedBytes > 0 && bufferedBytes + size > maxBufferedBytes) {
-          await flushBuckets();
-        }
-        addRecord(target, value, size);
-        recordCount += 1;
-        if (bufferedBytes >= maxBufferedBytes) await flushBuckets();
-      }
-      return;
-    }
-    for await (const value of values) {
-      signal.throwIfAborted();
-      const target = await getTarget(value);
-      const pair = value as readonly [unknown, unknown];
-      const group = combiners[target]!;
-      const pending = group.has(pair[0])
-        ? mergeValue!(group.get(pair[0]), pair[1])
-        : createCombiner!(pair[1]);
-      group.set(pair[0], isPromiseLike(pending) ? await pending : pending);
-      recordCount += 1;
-    }
-    for (let target = 0; target < combiners.length; target += 1) {
-      for (const [key, value] of combiners[target]!) {
-        const record = [key, value];
-        const size = serialize(record).byteLength + 64;
-        if (bufferedBytes > 0 && bufferedBytes + size > maxBufferedBytes) {
-          await flushBuckets();
-        }
-        addRecord(target, record, size);
-        if (bufferedBytes >= maxBufferedBytes) await flushBuckets();
-      }
-    }
-  };
-  const getTarget = async (value: unknown): Promise<number> => {
-    let target: unknown;
-    if (output.partitionMode === 'roundRobin') {
-      target = nextRoundRobinPartition;
-      nextRoundRobinPartition = (nextRoundRobinPartition + 1) % output.numPartitions;
-    } else {
-      if (!Array.isArray(value) || value.length !== 2) {
-        throw invalidArgument('Remote shuffle map output must contain key-value pairs');
-      }
-      target = partitioner === undefined
-        ? defaultPartition(value[0], output.numPartitions)
-        : await partitioner(value[0], output.numPartitions);
-    }
-    if (typeof target !== 'number' || !Number.isSafeInteger(target) ||
-      target < 0 || target >= output.numPartitions) {
-      throw invalidArgument(
-        `Partitioner returned ${String(target)}; expected an index from 0 to ${output.numPartitions - 1}`,
-      );
-    }
-    return target;
-  };
-  await appendValues();
-  await flushBuckets();
-  return { blockCounts, recordCount };
-}
-
-async function* readShufflePartition(
-  source: Extract<RemoteRDDPlan['source'], { readonly kind: 'shuffle' }>,
-  signal: AbortSignal,
-  authToken: string,
-  maxResponseBytes: number,
-): AsyncGenerator<unknown, void, unknown> {
-  for (const mapOutput of source.mapOutputs) {
-    signal.throwIfAborted();
-    const storedPartition = (source.reducePartitionId + (mapOutput.roundRobinOffset ?? 0)) %
-      source.numPartitions;
-    const blockCount = mapOutput.blockCounts?.[storedPartition] ?? 1;
-    for (let chunkIndex = 0; chunkIndex < blockCount; chunkIndex += 1) {
-      signal.throwIfAborted();
-      const block = await readShuffleBlock(
-        source,
-        mapOutput,
-        signal,
-        authToken,
-        maxResponseBytes,
-        chunkIndex,
-      );
-      yield* block;
-    }
-  }
-}
-
-async function readShuffleBlock(
-  source: Extract<RemoteRDDPlan['source'], { readonly kind: 'shuffle' }>,
-  mapOutput: Extract<RemoteRDDPlan['source'], { readonly kind: 'shuffle' }>['mapOutputs'][number],
-  signal: AbortSignal,
-  authToken: string,
-  maxResponseBytes: number,
-  chunkIndex: number,
-): Promise<readonly unknown[]> {
-  signal.throwIfAborted();
-  const reducePartitionId = (source.reducePartitionId + (mapOutput.roundRobinOffset ?? 0)) %
-    source.numPartitions;
-  const pathParts = [
-    'v1/shuffles',
-    encodeURIComponent(source.contextId),
-    encodeURIComponent(source.shuffleId),
-    String(mapOutput.mapPartitionId),
-    String(mapOutput.attemptNumber),
-    String(reducePartitionId),
-  ];
-  if (chunkIndex > 0) pathParts.push(String(chunkIndex));
-  const path = pathParts.join('/');
-  const failure = {
-    contextId: source.contextId,
-    shuffleId: source.shuffleId,
-    mapPartitionId: mapOutput.mapPartitionId,
-    attemptNumber: mapOutput.attemptNumber,
-    endpoint: mapOutput.endpoint,
-  };
-  let response: Response;
-  try {
-    response = await fetch(new URL(path, `${mapOutput.endpoint}/`), {
-      headers: { authorization: `Bearer ${authToken}` },
-      signal,
-    });
-  } catch (error) {
-    signal.throwIfAborted();
-    throw new ShuffleFetchError(failure, 'Shuffle worker is unavailable', { cause: error });
-  }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => undefined);
-    const message = `Shuffle block ${mapOutput.mapPartitionId}/${source.reducePartitionId} returned HTTP ${response.status}`;
-    if (response.status === 404 || response.status >= 500) {
-      throw new ShuffleFetchError(failure, message);
-    }
-    throw new SparkError('TASK_FAILED', message);
-  }
-  if (!(response.headers.get('content-type') ?? '').startsWith(
-    'application/vnd.spark-typescript.shuffle-block',
-  )) {
-    throw invalidArgument('Shuffle worker returned an invalid block content type');
-  }
-  let body: Buffer;
-  try {
-    body = await readResponseBody(response, maxResponseBytes);
-  } catch (error) {
-    signal.throwIfAborted();
-    if (error instanceof SparkError) throw error;
-    throw new ShuffleFetchError(failure, 'Shuffle block could not be read', { cause: error });
-  }
-  const block = deserialize(body) as RemoteShuffleBlockUpload;
-  validateShuffleBlockUpload(block);
-  if (block.address.contextId !== source.contextId ||
-    block.address.shuffleId !== source.shuffleId ||
-    block.address.mapPartitionId !== mapOutput.mapPartitionId ||
-    block.address.attemptNumber !== mapOutput.attemptNumber ||
-    block.address.reducePartitionId !== reducePartitionId ||
-    (block.address.chunkIndex ?? 0) !== chunkIndex) {
-    throw invalidArgument('Shuffle worker returned a block with mismatched identifiers');
-  }
-  return block.records;
-}
-
-async function readResponseBody(response: Response, maximumBytes: number): Promise<Buffer> {
-  const contentLength = response.headers.get('content-length');
-  if (contentLength !== null && Number(contentLength) > maximumBytes) {
-    throw new SparkError('INVALID_ARGUMENT', 'Shuffle response exceeds the configured byte limit');
-  }
-  if (response.body === null) return Buffer.alloc(0);
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, total);
-      const chunk = Buffer.from(value);
-      total += chunk.byteLength;
-      if (total > maximumBytes) {
-        await reader.cancel();
-        throw new SparkError('INVALID_ARGUMENT', 'Shuffle response exceeds the configured byte limit');
-      }
-      chunks.push(chunk);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-function workerBroadcastKey(contextId: string, id: number): string {
-  return `${contextId}:${id}`;
-}
-
-function validateWorkerContextId(contextId: string): void {
-  if (typeof contextId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/u.test(contextId)) {
-    throw invalidArgument('Worker context identifier is invalid');
   }
 }
 
@@ -919,6 +736,7 @@ function validateOptions(options: SparkWorkerServerOptions): void {
     ['port', options.port ?? 0],
     ['maxRequestBytes', options.maxRequestBytes ?? 64 * 1024 * 1024],
     ['maxResponseBytes', options.maxResponseBytes ?? 64 * 1024 * 1024],
+    ['maxConcurrentTasks', options.maxConcurrentTasks ?? 1],
   ] as const) {
     if (!Number.isSafeInteger(value) || value < (name === 'port' ? 0 : 1) ||
       (name === 'port' && value > 65535)) {
@@ -993,407 +811,20 @@ async function readRequestBody(
   request: IncomingMessage,
   maximumBytes: number,
 ): Promise<Buffer> {
-  const chunks: Buffer[] = [];
+  let chunks: Buffer[] = [];
   let total = 0;
-  for await (const chunk of request) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += bytes.byteLength;
-    if (total > maximumBytes) throw new SparkError('INVALID_ARGUMENT', 'Worker request exceeds the configured byte limit');
-    chunks.push(bytes);
+  for await (const chunk of request as AsyncIterable<Buffer>) {
+    total += chunk.byteLength;
+    if (total <= maximumBytes) chunks.push(chunk);
+    // The rest is still read. Answering earlier would break the connection
+    // while the client is sending, and it would not see the response.
+    else chunks = [];
+  }
+  if (total > maximumBytes) {
+    throw invalidArgument(`Worker request of ${total} bytes exceeds the configured ` +
+      `byte limit of ${maximumBytes} (maxRequestBytes)`);
   }
   return Buffer.concat(chunks, total);
-}
-
-function validateTaskRequest(task: RemoteTaskRequest): void {
-  if (task?.contextId !== undefined) validateWorkerContextId(task.contextId);
-  for (const [name, value] of [
-    ['jobId', task?.jobId],
-    ['stageId', task?.stageId],
-    ['partitionId', task?.partitionId],
-    ['attemptNumber', task?.attemptNumber],
-  ] as const) {
-    if (!Number.isSafeInteger(value) || value < 0) {
-      throw invalidArgument(`Remote task ${name} must be a non-negative safe integer`);
-    }
-  }
-  validateRemoteTaskPlan(task.plan, task.partitionId);
-  if (task.shuffleOutput !== undefined) validateShuffleOutput(task.shuffleOutput);
-}
-
-function validateRemoteTaskPlan(
-  value: unknown,
-  partitionId: number,
-  depth = 0,
-): asserts value is RemoteRDDPlan {
-  if (depth > 32 || !isRecord(value) || !Array.isArray(value.operations) ||
-    !isRecord(value.source)) {
-    throw invalidArgument('Remote task plan is invalid');
-  }
-  const source = value.source;
-  if (source.kind === 'parallelized') {
-    if (!Array.isArray(source.partitions) || source.partitions.length !== 1 ||
-      !Array.isArray(source.partitions[0])) {
-      throw invalidArgument('Remote parallelized task must contain exactly one partition');
-    }
-    if (source.selectedPartitionId !== undefined &&
-      (typeof source.selectedPartitionId !== 'number' ||
-        !Number.isSafeInteger(source.selectedPartitionId) ||
-        source.selectedPartitionId !== partitionId)) {
-      throw invalidArgument('Remote parallelized task partition does not match its task metadata');
-    }
-  } else if (source.kind === 'range') {
-    if (typeof source.start !== 'bigint' || typeof source.step !== 'bigint' ||
-      source.step === 0n || typeof source.baseSize !== 'bigint' ||
-      source.baseSize < 0n || typeof source.extraItems !== 'bigint' ||
-      source.extraItems < 0n || typeof source.outputBigInt !== 'boolean' ||
-      typeof source.numPartitions !== 'number' ||
-      !Number.isSafeInteger(source.numPartitions) || source.numPartitions < 1 ||
-      partitionId >= source.numPartitions) {
-      throw invalidArgument('Remote range task source is invalid');
-    }
-  } else if (source.kind === 'shuffle') {
-    validateRemoteShuffleSource(source, partitionId);
-  } else if (source.kind === 'cogroup') {
-    if (typeof source.numPartitions !== 'number' ||
-      !Number.isSafeInteger(source.numPartitions) || source.numPartitions < 1 ||
-      typeof source.reducePartitionId !== 'number' ||
-      !Number.isSafeInteger(source.reducePartitionId) ||
-      source.reducePartitionId < 0 ||
-      source.reducePartitionId >= source.numPartitions ||
-      source.reducePartitionId !== partitionId) {
-      throw invalidArgument('Remote cogroup task source is invalid');
-    }
-    validateRemoteShuffleSource(source.left, partitionId);
-    validateRemoteShuffleSource(source.right, partitionId);
-    if (source.left.numPartitions !== source.numPartitions ||
-      source.right.numPartitions !== source.numPartitions) {
-      throw invalidArgument('Remote cogroup shuffle partition counts do not match');
-    }
-  } else if (source.kind === 'union') {
-    if (typeof source.parentPartitionId !== 'number' ||
-      !Number.isSafeInteger(source.parentPartitionId) || source.parentPartitionId < 0 ||
-      typeof source.outputPartitionId !== 'number' ||
-      !Number.isSafeInteger(source.outputPartitionId) ||
-      source.outputPartitionId !== partitionId) {
-      throw invalidArgument('Remote union task source is invalid');
-    }
-    validateRemoteTaskPlan(source.parent, source.parentPartitionId, depth + 1);
-  } else if (source.kind === 'coalesce') {
-    if (typeof source.outputPartitionId !== 'number' ||
-      !Number.isSafeInteger(source.outputPartitionId) ||
-      source.outputPartitionId !== partitionId || !Array.isArray(source.parents) ||
-      source.parents.length === 0 || !Array.isArray(source.parentPartitionIds) ||
-      source.parentPartitionIds.length !== source.parents.length) {
-      throw invalidArgument('Remote coalesce task source is invalid');
-    }
-    let previousPartitionId = -1;
-    for (let index = 0; index < source.parents.length; index += 1) {
-      const parentPartitionId = source.parentPartitionIds[index];
-      if (typeof parentPartitionId !== 'number' ||
-        !Number.isSafeInteger(parentPartitionId) || parentPartitionId < 0 ||
-        parentPartitionId <= previousPartitionId) {
-        throw invalidArgument('Remote coalesce parent partition is invalid');
-      }
-      previousPartitionId = parentPartitionId;
-      validateRemoteTaskPlan(source.parents[index], parentPartitionId, depth + 1);
-    }
-  } else if (source.kind === 'cartesian') {
-    if (typeof source.leftPartitionId !== 'number' ||
-      !Number.isSafeInteger(source.leftPartitionId) || source.leftPartitionId < 0 ||
-      typeof source.rightPartitionId !== 'number' ||
-      !Number.isSafeInteger(source.rightPartitionId) || source.rightPartitionId < 0 ||
-      typeof source.outputPartitionId !== 'number' ||
-      !Number.isSafeInteger(source.outputPartitionId) ||
-      source.outputPartitionId !== partitionId) {
-      throw invalidArgument('Remote cartesian task source is invalid');
-    }
-    validateRemoteTaskPlan(source.left, source.leftPartitionId, depth + 1);
-    validateRemoteTaskPlan(source.right, source.rightPartitionId, depth + 1);
-  } else if (source.kind === 'zip' || source.kind === 'zipPartitions') {
-    if (typeof source.leftPartitionId !== 'number' ||
-      !Number.isSafeInteger(source.leftPartitionId) ||
-      source.leftPartitionId !== partitionId ||
-      typeof source.rightPartitionId !== 'number' ||
-      !Number.isSafeInteger(source.rightPartitionId) ||
-      source.rightPartitionId !== partitionId ||
-      typeof source.outputPartitionId !== 'number' ||
-      !Number.isSafeInteger(source.outputPartitionId) ||
-      source.outputPartitionId !== partitionId) {
-      throw invalidArgument('Remote zip task source is invalid');
-    }
-    validateRemoteTaskPlan(source.left, source.leftPartitionId, depth + 1);
-    validateRemoteTaskPlan(source.right, source.rightPartitionId, depth + 1);
-    if (source.kind === 'zipPartitions') {
-      validateRemoteFunctionDescriptor(source.mapper);
-    }
-  } else {
-    throw invalidArgument('Remote task source kind is unsupported');
-  }
-  validateRemoteTaskOperations(value.operations, partitionId);
-}
-
-function validateRemoteTaskOperations(
-  operations: readonly unknown[],
-  partitionId: number,
-): void {
-  const builtInOperations = new Set(['keys', 'values', 'glom']);
-  const callbackOperations = new Set([
-    'map', 'flatMap', 'filter', 'mapPartitions', 'mapPartitionsWithIndex',
-    'mapToPair', 'keyBy', 'mapValues', 'flatMapValues', 'foreach',
-    'foreachPartition',
-  ]);
-  for (const operation of operations) {
-    if (!isRecord(operation) || typeof operation.kind !== 'string') {
-      throw invalidArgument('Remote task operation is invalid');
-    }
-    if (operation.kind === 'sortByKey') {
-      if (typeof operation.ascending !== 'boolean' ||
-        (operation.memoryLimitBytes !== undefined &&
-          (typeof operation.memoryLimitBytes !== 'number' ||
-            !Number.isSafeInteger(operation.memoryLimitBytes) || operation.memoryLimitBytes < 1)) ||
-        (operation.fn !== undefined && (!isRecord(operation.fn) ||
-          typeof operation.fn.source !== 'string' || !isRecord(operation.fn.captures)))) {
-        throw invalidArgument('Remote sort operation is invalid');
-      }
-      if (operation.fn !== undefined) {
-        validateRemoteFunctionDescriptor(operation.fn);
-      }
-      continue;
-    }
-    if (operation.kind === 'takeOrdered') {
-      if (typeof operation.ascending !== 'boolean' ||
-        typeof operation.limit !== 'number' ||
-        !Number.isSafeInteger(operation.limit) || operation.limit < 1 ||
-        (operation.fn !== undefined && (!isRecord(operation.fn) ||
-          typeof operation.fn.source !== 'string' || !isRecord(operation.fn.captures)))) {
-        throw invalidArgument('Remote takeOrdered operation is invalid');
-      }
-      if (operation.fn !== undefined) {
-        validateRemoteFunctionDescriptor(operation.fn);
-      }
-      continue;
-    }
-    if (operation.kind === 'zipWithIndex') {
-      if (typeof operation.start !== 'bigint' || operation.start < 0n || 'fn' in operation) {
-        throw invalidArgument('Remote zipWithIndex operation is invalid');
-      }
-      continue;
-    }
-    if (operation.kind === 'zipWithUniqueId') {
-      if (typeof operation.numPartitions !== 'number' ||
-        !Number.isSafeInteger(operation.numPartitions) ||
-        operation.numPartitions < 1 || partitionId >= operation.numPartitions ||
-        'fn' in operation) {
-        throw invalidArgument('Remote zipWithUniqueId operation is invalid');
-      }
-      continue;
-    }
-    if (operation.kind === 'sample') {
-      if (typeof operation.withReplacement !== 'boolean' ||
-        typeof operation.fraction !== 'number' ||
-        typeof operation.seed !== 'number' || !Number.isSafeInteger(operation.seed) ||
-        'fn' in operation) {
-        throw invalidArgument('Remote sample operation is invalid');
-      }
-      validateSampleFraction(operation.withReplacement, operation.fraction);
-      continue;
-    }
-    if (operation.kind === 'sampleByKey') {
-      if (typeof operation.withReplacement !== 'boolean' ||
-        typeof operation.seed !== 'number' || !Number.isSafeInteger(operation.seed) ||
-        !Array.isArray(operation.fractions) || 'fn' in operation) {
-        throw invalidArgument('Remote sampleByKey operation is invalid');
-      }
-      for (const entry of operation.fractions) {
-        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[1] !== 'number') {
-          throw invalidArgument('Remote sampleByKey fractions are invalid');
-        }
-        validateSampleFraction(operation.withReplacement, entry[1], 'sampleByKey()');
-      }
-      continue;
-    }
-    if (operation.kind === 'sampleByKeyExactCounts') {
-      if ('fn' in operation || 'selections' in operation) {
-        throw invalidArgument('Remote exact sample count operation is invalid');
-      }
-      continue;
-    }
-    if (operation.kind === 'sampleByKeyExact') {
-      if (!Array.isArray(operation.selections) || 'fn' in operation) {
-        throw invalidArgument('Remote exact sample operation is invalid');
-      }
-      for (const selection of operation.selections) {
-        if (!Array.isArray(selection) || selection.length !== 4 ||
-          !Number.isSafeInteger(selection[1]) || selection[1] < 0 ||
-          typeof selection[2] !== 'bigint' || selection[2] < 0n ||
-          !Number.isSafeInteger(selection[3]) || selection[3] < 0) {
-          throw invalidArgument('Remote exact sample selections are invalid');
-        }
-      }
-      continue;
-    }
-    if (operation.kind === 'randomSplit') {
-      if (typeof operation.seed !== 'number' || !Number.isSafeInteger(operation.seed) ||
-        typeof operation.lowerBound !== 'number' || !Number.isFinite(operation.lowerBound) ||
-        typeof operation.upperBound !== 'number' || !Number.isFinite(operation.upperBound) ||
-        operation.lowerBound < 0 || operation.lowerBound > operation.upperBound ||
-        operation.upperBound > 1 || 'fn' in operation) {
-        throw invalidArgument('Remote randomSplit operation is invalid');
-      }
-      continue;
-    }
-    if (operation.kind === 'filterByKey') {
-      if (!('key' in operation) || 'fn' in operation) {
-        throw invalidArgument('Remote key filter operation is invalid');
-      }
-      continue;
-    }
-    if (operation.kind === 'pipe') {
-      const pipe = operation.pipe;
-      const encodings = new Set([
-        'utf8', 'utf-8', 'ascii', 'latin1', 'binary', 'ucs2', 'ucs-2',
-        'utf16le', 'utf-16le',
-      ]);
-      if (!isRecord(pipe) || !Array.isArray(pipe.command) ||
-        pipe.command.length === 0 || pipe.command.some((part) => typeof part !== 'string') ||
-        pipe.command[0] === '' ||
-        (pipe.env !== undefined && (!isRecord(pipe.env) ||
-          Object.values(pipe.env).some((value) => typeof value !== 'string'))) ||
-        (pipe.separateWorkingDir !== undefined &&
-          typeof pipe.separateWorkingDir !== 'boolean') ||
-        (pipe.bufferSize !== undefined &&
-          (typeof pipe.bufferSize !== 'number' ||
-            !Number.isSafeInteger(pipe.bufferSize) || pipe.bufferSize < 1)) ||
-        (pipe.encoding !== undefined &&
-          (typeof pipe.encoding !== 'string' || !encodings.has(pipe.encoding))) ||
-        'fn' in operation) {
-        throw invalidArgument('Remote pipe operation is invalid');
-      }
-      if (pipe.printPipeContext !== undefined) {
-        validateRemoteFunctionDescriptor(pipe.printPipeContext);
-      }
-      if (pipe.printRDDElement !== undefined) {
-        validateRemoteFunctionDescriptor(pipe.printRDDElement);
-      }
-      continue;
-    }
-    if (operation.kind === 'combineByKey') {
-      if (!isRecord(operation.combineByKey)) {
-        throw invalidArgument('Remote combine operation is invalid');
-      }
-      validateRemoteFunctionDescriptor(operation.combineByKey.mergeCombiners);
-      continue;
-    }
-    if (builtInOperations.has(operation.kind)) {
-      if ('fn' in operation) throw invalidArgument('Built-in remote task operations do not accept callbacks');
-      continue;
-    }
-    if (!callbackOperations.has(operation.kind) || !isRecord(operation.fn) ||
-      typeof operation.fn.source !== 'string' || !isRecord(operation.fn.captures)) {
-      throw invalidArgument('Remote task callback operation is invalid');
-    }
-  }
-}
-
-function validateRemoteShuffleSource(
-  value: unknown,
-  partitionId: number,
-): asserts value is RemoteShuffleRDDSource {
-  if (!isRecord(value) || value.kind !== 'shuffle' ||
-    typeof value.contextId !== 'string' ||
-    typeof value.shuffleId !== 'string' ||
-    typeof value.reducePartitionId !== 'number' ||
-    !Number.isSafeInteger(value.reducePartitionId) || value.reducePartitionId < 0 ||
-    typeof value.numPartitions !== 'number' ||
-    !Number.isSafeInteger(value.numPartitions) || value.numPartitions < 1 ||
-    value.reducePartitionId >= value.numPartitions ||
-    value.reducePartitionId !== partitionId ||
-    !Array.isArray(value.mapOutputs)) {
-    throw invalidArgument('Remote shuffle task source is invalid');
-  }
-  validateShuffleBlockAddress({
-    contextId: value.contextId,
-    shuffleId: value.shuffleId,
-    mapPartitionId: 0,
-    attemptNumber: 0,
-    reducePartitionId: value.reducePartitionId,
-  });
-  for (const mapOutput of value.mapOutputs) {
-    if (!isRecord(mapOutput) || typeof mapOutput.endpoint !== 'string' ||
-      typeof mapOutput.mapPartitionId !== 'number' ||
-      !Number.isSafeInteger(mapOutput.mapPartitionId) || mapOutput.mapPartitionId < 0 ||
-      typeof mapOutput.attemptNumber !== 'number' ||
-      !Number.isSafeInteger(mapOutput.attemptNumber) || mapOutput.attemptNumber < 0 ||
-      (mapOutput.recordCount !== undefined &&
-        (!Number.isSafeInteger(mapOutput.recordCount) || (mapOutput.recordCount as number) < 0)) ||
-      (mapOutput.blockCounts !== undefined &&
-        (!Array.isArray(mapOutput.blockCounts) || mapOutput.blockCounts.length !== value.numPartitions ||
-          mapOutput.blockCounts.some((count) => typeof count !== 'number' ||
-            !Number.isSafeInteger(count) || count < 0))) ||
-      (mapOutput.roundRobinOffset !== undefined &&
-        (!Number.isSafeInteger(mapOutput.roundRobinOffset) ||
-          (mapOutput.roundRobinOffset as number) < 0 ||
-          (mapOutput.roundRobinOffset as number) >= value.numPartitions))) {
-      throw invalidArgument('Remote shuffle map output is invalid');
-    }
-    let endpoint: URL;
-    try {
-      endpoint = new URL(mapOutput.endpoint);
-    } catch {
-      throw invalidArgument('Remote shuffle map output endpoint is invalid');
-    }
-    if (!['http:', 'https:'].includes(endpoint.protocol) ||
-      endpoint.username.length > 0 || endpoint.password.length > 0 ||
-      endpoint.search.length > 0 || endpoint.hash.length > 0 || endpoint.pathname !== '/') {
-      throw invalidArgument('Remote shuffle map output endpoint is invalid');
-    }
-  }
-}
-
-function validateShuffleOutput(value: RemoteShuffleOutputDescriptor): void {
-  if (!isRecord(value) || typeof value.contextId !== 'string' ||
-    typeof value.shuffleId !== 'string' || !Number.isSafeInteger(value.numPartitions) ||
-    value.numPartitions < 1 ||
-    (value.partitionMode !== 'pairs' && value.partitionMode !== 'roundRobin') ||
-    (value.maxBufferedBytes !== undefined &&
-      (!Number.isSafeInteger(value.maxBufferedBytes) || value.maxBufferedBytes < 1))) {
-    throw invalidArgument('Remote shuffle output descriptor is invalid');
-  }
-  validateShuffleBlockAddress({
-    contextId: value.contextId,
-    shuffleId: value.shuffleId,
-    mapPartitionId: 0,
-    attemptNumber: 0,
-    reducePartitionId: 0,
-  });
-  if (value.partitionMode === 'roundRobin' && value.partitioner !== undefined) {
-    throw invalidArgument('Round-robin shuffle output does not accept a partitioner');
-  }
-  if (value.partitionMode === 'roundRobin' && value.mapSideCombine !== undefined) {
-    throw invalidArgument('Round-robin shuffle output does not accept a combiner');
-  }
-  if (value.partitioner !== undefined) {
-    validateRemoteFunctionDescriptor(value.partitioner);
-  }
-  if (value.mapSideCombine !== undefined) {
-    if (!isRecord(value.mapSideCombine)) {
-      throw invalidArgument('Remote map-side combiner is invalid');
-    }
-    validateRemoteFunctionDescriptor(value.mapSideCombine.createCombiner);
-    validateRemoteFunctionDescriptor(value.mapSideCombine.mergeValue);
-  }
-}
-
-function validateRemoteFunctionDescriptor(value: unknown): asserts value is RemoteFunctionDescriptor {
-  if (!isRecord(value) || typeof value.source !== 'string' ||
-    !isRecord(value.captures)) {
-    throw invalidArgument('Remote task callback descriptor is invalid');
-  }
-  createRemoteFunction(value as unknown as RemoteFunctionDescriptor);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function sendError(response: ServerResponse, status: number, message: string): void {
