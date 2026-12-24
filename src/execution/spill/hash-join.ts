@@ -1,3 +1,4 @@
+import { DenseJoinIndex } from './dense-join-index.js';
 import { forEachRow, type RowBatch } from '../batches.js';
 import type { ColumnVector } from '../columnar.js';
 import { cooperativeYield, cooperativeYieldDue } from '../cooperative.js';
@@ -32,6 +33,7 @@ interface BuildOptions<T> {
   columnRow?: ((vectors: readonly ColumnVector<T>[], row: number) => Row<T>) | undefined;
   key: ((row: Row<T>) => JoinKey | null) | undefined;
   keepBuild: boolean;
+  denseKeys?: boolean;
   /** The match function reads only probe values and needs no build payload. */
   countBuildKeys?: boolean;
   /** Semi and anti joins only need to know whether a key exists. */
@@ -52,10 +54,22 @@ function openStore<T>(
     : openJoinSpill(options.policy, signal, options.keepBuild);
 }
 
+type BuildResult<T, Index> =
+  | { kind: 'memory'; all: JoinEntry<T>[]; index: Index }
+  | ({ kind: 'spill' } & PreparedJoinSpill<T>);
+
+export function buildJoinIndex<T>(
+  options: BuildOptions<T> & { denseKeys?: false }, signal?: AbortSignal,
+): Promise<BuildResult<T, Map<JoinKey, JoinBucket<T>>>>;
+export function buildJoinIndex<T>(
+  options: BuildOptions<T>, signal?: AbortSignal,
+): Promise<BuildResult<T, ReadonlyMap<JoinKey, JoinBucket<T>>>>;
 export async function buildJoinIndex<T>(options: BuildOptions<T>, signal?: AbortSignal) {
   const { key, keepBuild, memory } = options;
   const all: JoinEntry<T>[] = [];
-  const index = new Map<JoinKey, JoinBucket<T>>();
+  const dense = options.denseKeys && key && !options.countBuildKeys
+    ? new DenseJoinIndex<T>() : undefined;
+  const index = dense ?? new Map<JoinKey, JoinBucket<T>>();
   let spill: Store<T> | undefined;
   let built = 0;
   const empty: Row<T> = [];
@@ -97,7 +111,11 @@ export async function buildJoinIndex<T>(options: BuildOptions<T>, signal?: Abort
     }
     if (!spill && memory) {
       try {
-        memory.row(row, memoryEstimateBytes.joinResultRow + options.keyBytes(hash));
+        const { joinResultRow, mapEntryKey, rowReference } = memoryEstimateBytes;
+        // Direct slots derive the key from the offset. Allow space for array growth.
+        memory.row(row, dense?.appends(hash)
+          ? joinResultRow - mapEntryKey + 2 * rowReference + (keepBuild ? options.keyBytes(hash) : 0)
+          : joinResultRow + options.keyBytes(hash));
       } catch (error) {
         if (!key || !options.canSpill(error) || !findSpillRuntime()) throw error;
         memory.release();

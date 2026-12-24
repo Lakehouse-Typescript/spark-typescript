@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 — 2026-12-24
+
+- Use a dense build-side index for hash joins and keep collision lookups correct.
+
+## 0.2.0 — 2026-12-24
 
 - Compare and group tuple and object keys by value.
 - Preserve pair operations through filtering, unions, and other pair-preserving transformations.
@@ -18,17 +22,22 @@
   worker's heartbeats, shuffle reads, and cancellation. `maxConcurrentTasks`
   limits the threads of a worker, and `spark.executor.cores` sets how many tasks
   the driver sends to each executor.
-- Divide `range()` like `parallelize()`, and group `coalesce()` partitions like
-  Apache Spark. Rows can move to a different partition than before.
-- Write checkpoints in a new format with row checksums. Checkpoint files from
-  earlier builds cannot be read.
-- Reject class instances in checkpoints and disk persistence, because reading
-  them back would lose their class.
 - Write objects as JSON in `saveAsTextFile()` and `pipe()`.
-- Return copies of cached rows from actions. Class instances are still shared.
 - Keep the tables that a DataFrame was created with when a name is registered again.
 - Name the column and the received value when a DataFrame row does not match its schema.
 - Warn about `spark.sql.*` settings, which have no effect in the local SQL session.
+
+### Breaking changes
+
+- Divide `range()` like `parallelize()`, and group `coalesce()` partitions like
+  Apache Spark. Rows can move to a different partition than before.
+- Write checkpoints with row checksums. Checkpoints from earlier builds need to
+  be regenerated before they can be read.
+- Require plain values or supported built-ins in shuffles to isolate mutable
+  results.
+- Reject class instances in checkpoints and disk persistence because their
+  class cannot be restored from the stored value.
+- Return copies of cached rows from actions. Class instances remain shared.
 
 ### Added
 
