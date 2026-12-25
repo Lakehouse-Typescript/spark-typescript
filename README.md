@@ -1,5 +1,7 @@
 # spark-typescript
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 Build partitioned data pipelines in TypeScript with an API inspired by Apache
 Spark's RDD model. Transformations build lazy lineage, and actions evaluate it
 across local or remote workers.
@@ -13,6 +15,9 @@ npm install spark-typescript
 ```
 
 Create a local context and count words across three partitions:
+
+Save this as `example.mts` and run `node --experimental-strip-types example.mts`.
+The counts are `one: 1`, `two: 2`, and `three: 3` in any order.
 
 ```ts
 import { SparkConf, SparkContext } from "spark-typescript";
@@ -37,6 +42,20 @@ try {
 The [guide](docs/guide.md) covers remote workers, SQL and DataFrames, and
 server-backed sessions. See the [documentation index](docs/index.md) for
 examples by topic.
+
+## Choose a reader
+
+The word count above uses `spark-typescript` alone. Add the packages for
+your data source when you switch to `SparkSession` from `spark-typescript/sql`.
+
+| Read | Install alongside `spark-typescript` |
+| --- | --- |
+| [Delta tables](#delta-dataframes) | `npm install spark-sql delta-typescript` |
+| [Parquet files](#parquet-dataframes) | `npm install spark-sql parquet-typescript` |
+| [Lance datasets](#lance-dataframes) | `npm install spark-sql lance-typescript apache-arrow` |
+
+Try the [local Delta and Iceberg example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/delta-spark-iceberg.md)
+to create a table, filter it with Spark, and compare the two formats.
 
 ## Embedded execution
 
@@ -91,6 +110,8 @@ store and cleans up when a consumer exits the loop early.
 
 ## Iceberg catalogs
 
+The following integration snippets use an existing Spark session (`spark`)
+and a catalog (`catalog`) that contains the example tables.
 Register a catalog with a `loadTable(identifier, options)` method on either
 the session or its SparkContext. Both readers share the registration.
 Use a catalog-qualified name or pass an opened Iceberg table directly.
@@ -404,3 +425,6 @@ type-checks the public reader APIs and exercises local and remote reads.
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+[lh-pkg]: https://www.npmjs.com/package/spark-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

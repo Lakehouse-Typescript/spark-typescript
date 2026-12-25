@@ -1,7 +1,15 @@
 {
   "name": "spark-typescript",
   "version": "0.2.1",
-  "description": "A TypeScript runtime for partitioned RDD pipelines inspired by Apache Spark.",
+  "description": "Build partitioned data pipelines in TypeScript with a Spark-style RDD API.",
+  "keywords": [
+    "spark",
+    "rdd",
+    "distributed-computing",
+    "typescript",
+    "apache-spark",
+    "data-processing"
+  ],
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -18,7 +26,7 @@
   },
   "files": [
     "dist",
-    "src",
+    "!dist/**/*.map",
     "README.md",
     "LICENSE"
   ],
@@ -75,13 +83,15 @@
     "test:connectors": "npm run build && node scripts/test-connectors.mjs",
     "test:package": "npm run build && node scripts/test-package.mjs",
     "check": "npm run typecheck && npm run typecheck:api && npm test && npm run test:package",
-    "prepack": "npm run build"
+    "prepack": "npm run build -- --sourceMap false"
   },
   "peerDependencies": {
     "spark-sql": ">=0.2.0",
     "parquet-typescript": ">=0.2.0",
     "delta-typescript": ">=0.5.1",
-    "lance-typescript": ">=0.3.1"
+    "lance-typescript": ">=0.3.1",
+    "apache-arrow": ">=21.2.0",
+    "ts-spark-connector": ">=3.5.1"
   },
   "peerDependenciesMeta": {
     "spark-sql": {
@@ -94,6 +104,12 @@
       "optional": true
     },
     "lance-typescript": {
+      "optional": true
+    },
+    "apache-arrow": {
+      "optional": true
+    },
+    "ts-spark-connector": {
       "optional": true
     }
   },
