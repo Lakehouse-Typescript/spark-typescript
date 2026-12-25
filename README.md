@@ -404,6 +404,18 @@ boolean and string columns with matching key types. Use `ORDER BY` to
 specify result order across shuffle partitions. The SQL frontend handles
 additional join predicates and explicit resource budgets locally.
 
+## Set up SQL and worker requests
+
+| Import | Packages to install alongside `spark-typescript` |
+| --- | --- |
+| `spark-typescript/sql` | `spark-sql` |
+| `spark-typescript/connect` | `spark-sql` and `ts-spark-connector` |
+| `spark-typescript/thrift` | `spark-sql` and `hive-driver` |
+
+The worker accepts request bodies up to 64 MiB by default. For an 8 MiB
+ingress budget, set `maxRequestBytes: 8 * 1024 * 1024` on the worker server.
+Size shuffle responses separately with `maxResponseBytes`.
+
 ## Development
 
 ```sh
