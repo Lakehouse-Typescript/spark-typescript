@@ -1727,15 +1727,16 @@ export class SparkContext {
   async #sendHeartbeat(endpoint: string): Promise<void> {
     const url = new URL(`v1/contexts/${this.#remoteContextId}`, `${endpoint}/`).toString();
     let next = this.#heartbeatIntervalMs;
+    // Keep the deadline alive for the full request, including a stalled response.
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(),
+      Math.min(remoteCleanupTimeoutMs, Math.max(1_000, this.#heartbeatIntervalMs)));
+    timer.unref();
     try {
       const response = await fetch(url, {
         method: 'PUT',
         headers: { authorization: `Bearer ${this.#executorToken}` },
-        signal: AbortSignal.any([
-          this.#stopController.signal,
-          AbortSignal.timeout(Math.min(remoteCleanupTimeoutMs,
-            Math.max(1_000, this.#heartbeatIntervalMs))),
-        ]),
+        signal: AbortSignal.any([this.#stopController.signal, deadline.signal]),
       });
       await response.body?.cancel();
       this.#missedHeartbeats.set(endpoint, 0);
@@ -1751,6 +1752,8 @@ export class SparkContext {
       }
       // Look again soon, so that a frozen executor does not hold its tasks for long.
       next = Math.min(next, 1_000);
+    } finally {
+      clearTimeout(timer);
     }
     this.#scheduleHeartbeat(endpoint, next);
   }
