@@ -1627,18 +1627,16 @@ export class SparkContext {
       if (remote) await publishDirectory(remote, directory, signal);
       rdd._markCheckpointed(remote ? remote.root + remote.path : directory);
     } catch (error) {
-      if (pendingWrites.size > 0) {
-        const cleanup = Promise.allSettled(pendingWrites)
-          .then(() => rm(directory, { recursive: true, force: true }));
+      // A cancelled writer can still rename its temporary file while cleanup runs.
+      // Serialize the two removals and preserve the original task error.
+      const writers = [...pendingWrites];
+      const discard = () => rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
+      const removed = await discard().then(() => true, () => false);
+      if (!removed || writers.length > 0) {
+        const cleanup = Promise.allSettled(writers).then(discard);
         this.#checkpointCleanups.add(cleanup);
-        const remove = (): void => { this.#checkpointCleanups.delete(cleanup); };
-        void cleanup.then(remove, remove);
-      }
-      try {
-        await rm(directory, { recursive: true, force: true });
-      } catch (cleanupError) {
-        // An open file may delay deletion until its task settles on Windows.
-        if (pendingWrites.size === 0) throw cleanupError;
+        void cleanup.catch(reason => process.emitWarning('Checkpoint cleanup failed: ' + reason))
+          .finally(() => this.#checkpointCleanups.delete(cleanup));
       }
       throw error;
     }

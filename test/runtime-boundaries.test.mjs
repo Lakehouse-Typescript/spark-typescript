@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import assert from 'node:assert/strict';
 import { mkdtemp, open, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -22,6 +24,37 @@ test('checkpoint writes fail cleanly when the filesystem makes no progress', asy
     yield 'value';
   })()), /write made no progress/);
   assert.deepEqual(await readdir(directory), []);
+});
+
+test('a busy checkpoint directory preserves the partition error and gets cleaned up', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'spark-checkpoint-cleanup-'));
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  const original = fs.rm;
+  let busy = true;
+  const mock = t.mock.method(fs, 'rm', async (path, options) => {
+    if (busy && typeof path === 'string' && path.startsWith(join(directory, 'rdd-'))) {
+      busy = false;
+      throw Object.assign(new Error('checkpoint directory busy'), { code: 'ENOTEMPTY' });
+    }
+    return original(path, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    context.setCheckpointDir(directory);
+    const values = context.parallelize([1], 1);
+    values._writeCheckpointPartition = async () => { throw new Error('checkpoint partition failed'); };
+    values.checkpoint();
+    await assert.rejects(values.count(), /checkpoint partition failed/);
+    assert.equal(busy, false);
+    assert.equal(values.isCheckpointed(), false);
+    await context.stop();
+    assert.deepEqual(await readdir(directory), []);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    await context.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('nested task failures cancel the local iterator', async (t) => {
