@@ -9,6 +9,7 @@
 
 - Turn RDD partitions into a DataFrame with `SparkSession.createDataFrame` and query them with SQL.
 - Add readers for Parquet, Iceberg, Delta, Lance or Kafka as your pipeline needs them.
+- Read projected Lance columns with exact 64-bit integers and nanosecond timestamps.
 
 ## Choose a processing unit
 

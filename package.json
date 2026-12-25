@@ -1,6 +1,6 @@
 {
   "name": "spark-typescript",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Build partitioned data pipelines in TypeScript with a Spark-style RDD API.",
   "keywords": [
     "spark",
@@ -89,7 +89,7 @@
     "spark-sql": ">=0.2.0",
     "parquet-typescript": ">=0.2.0",
     "delta-typescript": ">=0.5.1",
-    "lance-typescript": ">=0.4.0",
+    "lance-typescript": ">=0.5.0",
     "arrow-typescript": ">=0.1.0",
     "ts-spark-connector": ">=3.5.1"
   },
@@ -124,6 +124,6 @@
     "typescript": "5.9.3",
     "parquet-typescript": ">=0.2.0",
     "delta-typescript": ">=0.5.1",
-    "lance-typescript": ">=0.4.0"
+    "lance-typescript": ">=0.5.0"
   }
 }

@@ -179,7 +179,7 @@ To verify both interfaces with a built Iceberg checkout, run
 
 ## Lance DataFrames
 
-Install `lance-typescript` with native `arrow-typescript` support alongside
+Install `lance-typescript` 0.5.0 or later and `arrow-typescript` alongside
 `spark-typescript` and `spark-sql`.
 Pass a local dataset directory or file URL. The driver opens a snapshot
 per action and streams selected fields as Arrow batches. Fixed-size
