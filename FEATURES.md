@@ -1,0 +1,18 @@
+# Spark features
+
+## Build partitioned pipelines
+
+- Use `SparkContext` to split input across partitions and describe transformations as lazy operations.
+- Evaluate the pipeline with an action on local or remote workers.
+
+## Query DataFrames
+
+- Turn RDD partitions into a DataFrame with `SparkSession.createDataFrame` and query them with SQL.
+- Add readers for Parquet, Iceberg, Delta, Lance or Kafka as your pipeline needs them.
+
+## Choose a processing unit
+
+- Read individual rows with `toLocalIterator` or access column vectors with `toColumnBatches`.
+- Filter a batch by position and project columns while reusing the original buffers.
+
+[Quick start](README.md#quick-start) · [Choose a reader](README.md#choose-a-reader) · [Embedded execution](README.md#embedded-execution) · [Streaming DataFrames](README.md#streaming-dataframes) · [SQL over RDD partitions](README.md#sql-over-rdd-partitions)

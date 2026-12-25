@@ -6,7 +6,7 @@ Build partitioned data pipelines in TypeScript with an API inspired by Apache
 Spark's RDD model. Transformations build lazy lineage, and actions evaluate it
 across local or remote workers.
 
-[Quick start](#quick-start) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 
 ## Quick start
 
