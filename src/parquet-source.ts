@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { INTERNAL_FACTORY_TOKEN } from './internal.js';
 import { fileRows } from './execution/file-blocks.js';
-import { streamParquet } from 'parquet-typescript';
+import * as parquet from 'parquet-typescript';
 import { parquetFooter, parquetReadLayout, parquetSchema, type parquetTypes } from 'parquet-typescript/internal';
 import type { IcebergField, IcebergFieldType, IcebergScanTable } from 'spark-sql';
 import type { SparkContext } from './context.js';
@@ -116,8 +116,14 @@ async function* pathsFor(context: SparkContext, paths: readonly string[], signal
 async function describe(context: SparkContext, path: string, signal: AbortSignal): Promise<FilePlan> {
   const file = await openRanges(context, path, signal);
   try {
-    const { metadata } = await parquetFooter.readParquetFooter(file, undefined, 8, true, false);
-    const fields = parquetSchema.parquetSchema(metadata).children.map(field);
+    const provider: typeof parquet & {
+      readParquetLayout?: (input: typeof file, options: { signal: AbortSignal }) =>
+        Promise<{ metadata: parquetTypes.FileMetaData; tree: Node }>;
+    } = parquet;
+    const layout = await provider.readParquetLayout?.(file, { signal });
+    // Earlier providers return the footer separately from its physical schema.
+    const { metadata } = layout ?? await parquetFooter.readParquetFooter(file, undefined, 8, true, false);
+    const fields = (layout?.tree ?? parquetSchema.parquetSchema(metadata)).children.map(field);
     return { path, size: file.size, count: metadata.num_rows, fields };
   } finally {
     await file.close();
@@ -130,7 +136,7 @@ async function* scanFiles(context: SparkContext, files: FilePlan[], columns: rea
     if (!context._usesWorkerReads(file.path)) {
       const input = await openRanges(context, file.path, signal);
       try {
-        for await (const row of streamParquet(input, { columns, signal })) {
+        for await (const row of parquet.streamParquet(input, { columns, signal })) {
           signal.throwIfAborted();
           yield columns.map(name => row[name]);
         }
