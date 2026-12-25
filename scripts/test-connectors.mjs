@@ -1,10 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const lock = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8'));
+const arrow = lock.packages['node_modules/arrow-typescript'].resolved;
+const arrowPackage = arrow.startsWith('file:') ? resolve(root, arrow.slice(5)) : arrow;
 const peers = process.argv.slice(2).map(path => resolve(path));
 if (peers.length !== 3) {
   throw new Error('Pass the spark-sql, delta-typescript and lance-typescript tarballs');
@@ -18,7 +21,7 @@ try {
   const options = {cwd: consumer, stdio: 'inherit'};
   execFileSync('npm', [
     'install', '--no-audit', '--no-fund', '--ignore-scripts',
-    join(consumer, spark.filename), ...peers, 'apache-arrow@>=21.2.0', 'parquet-typescript@>=0.2.0',
+    join(consumer, spark.filename), ...peers, arrowPackage, 'parquet-typescript@>=0.2.0',
   ], options);
   await writeFile(join(consumer, 'readers.mts'), `
 import { SparkWorkerServer } from 'spark-typescript';

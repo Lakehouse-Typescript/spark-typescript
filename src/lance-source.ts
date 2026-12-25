@@ -42,7 +42,7 @@ function codec(type: string): Codec {
     return storageCodec('binary', x => ({kind: 'binary', bytes: x as Uint8Array}));
   }
   if (type === 'date32:day' || type === 'date64:ms') {
-    return { type: 'date', decode: x => ({kind: 'date', day: Math.floor(Number(x) / 86400000)}) };
+    return { type: 'date', decode: x => ({kind: 'date', day: type === 'date32:day' ? Number(x) : Math.floor(Number(x) / 86400000)}) };
   }
   const time = /^time(?:32|64):(s|ms|us|ns)$/.exec(type);
   if (time) {
@@ -64,12 +64,7 @@ function codec(type: string): Codec {
   const decimal = /^decimal:(\d+):\d+:(\d+)$/.exec(type);
   if (decimal) {
     const scale = Number(decimal[2]);
-    return { type: 'decimal', decode: value => {
-      const words = value as Uint32Array;
-      let coefficient = 0n;
-      for (let i = words.length - 1; i >= 0; i--) coefficient = (coefficient << 32n) | BigInt(words[i]! >>> 0);
-      return {kind: 'decimal', coefficient: BigInt.asIntN(Number(decimal[1]), coefficient), scale};
-    } };
+    return { type: 'decimal', decode: value => ({kind: 'decimal', coefficient: value as bigint, scale}) };
   }
   return { type: 'unknown', decode: () => { throw invalidArgument('Unsupported Lance field type: ' + type); } };
 }
@@ -190,14 +185,16 @@ async function* batchesFrom(
   }
   for await (const batch of batches) {
     active.throwIfAborted();
+    if (!Array.isArray(batch.columns)) {
+      throw invalidArgument('Lance reads require a lance-typescript build with native arrow-typescript batches');
+    }
     const vectors = selected.map(({field, decode}) => {
       const vector = batch.getChild(field.name);
       if (!vector) throw invalidArgument('Missing Lance column: ' + field.name);
       const timestamp = field.logicalType.startsWith('timestamp:');
       return { get(row: number): SqlValue {
         if (!vector.isValid(row)) return null;
-        // Arrow's timestamp getter rounds to milliseconds. Read the original integer ticks.
-        return decode(timestamp ? arrowTimestampTicks(vector.data, row) : vector.get(row));
+        return decode(timestamp ? arrowTimestampTicks(vector, row) : vector.get(row));
       } };
     });
     yield {rowCount: batch.numRows, vectors};

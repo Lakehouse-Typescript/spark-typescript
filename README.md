@@ -52,7 +52,7 @@ your data source when you switch to `SparkSession` from `spark-typescript/sql`.
 | --- | --- |
 | [Delta tables](#delta-dataframes) | `npm install spark-sql delta-typescript` |
 | [Parquet files](#parquet-dataframes) | `npm install spark-sql parquet-typescript` |
-| [Lance datasets](#lance-dataframes) | `npm install spark-sql lance-typescript apache-arrow` |
+| [Lance datasets](#lance-dataframes) | `npm install spark-sql lance-typescript arrow-typescript` |
 
 Try the [local Delta and Iceberg example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/delta-spark-iceberg.md)
 to create a table, filter it with Spark, and compare the two formats.
@@ -179,7 +179,8 @@ To verify both interfaces with a built Iceberg checkout, run
 
 ## Lance DataFrames
 
-Install `lance-typescript` alongside `spark-typescript` and `spark-sql`.
+Install `lance-typescript` with native `arrow-typescript` support alongside
+`spark-typescript` and `spark-sql`.
 Pass a local dataset directory or file URL. The driver opens a snapshot
 per action and streams selected fields as Arrow batches. Fixed-size
 embedding vectors appear as SQL lists. Use `batchSize` to set the source

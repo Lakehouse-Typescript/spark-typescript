@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { DateDay, Decimal, makeData, makeVector, TimeMicrosecond, TimestampNanosecond, Field, FixedSizeList, Float32, Int32, Int64, Schema, Table, Utf8, vectorFromArray } from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { appendLanceDataset, createLanceDataset, createLanceTag, deleteLanceRows } from 'lance-typescript';
 import { NodeLanceStorage } from 'lance-typescript/node';
 import { SparkSession } from 'spark-typescript/sql';
@@ -21,18 +21,18 @@ async function fixture(t) {
 }
 
 function data(ids) {
-  const embedding = new FixedSizeList(3, new Field('item', new Float32(), false));
-  return new Table(new Schema([
-    new Field('id', new Int32(), false),
-    new Field('name', new Utf8(), true),
-    new Field('embedding', embedding, true),
-    new Field('wide', new Int64(), false),
-  ]), {
-    id: vectorFromArray(ids, new Int32()),
-    name: vectorFromArray(ids.map(id => id % 2 ? 'odd' : null), new Utf8()),
-    embedding: vectorFromArray(ids.map(id => id === 2 ? null : [id, 1.5, -2]), embedding),
-    wide: vectorFromArray(ids.map(id => 9007199254740992n + BigInt(id)), new Int64()),
-  });
+  const embedding = arrow.fixedSizeList('float32', 3, false);
+  return arrow.tableFromArrays({
+    id: arrow.vectorFromArray(ids, 'int32'),
+    name: arrow.vectorFromArray(ids.map(id => id % 2 ? 'odd' : null), 'utf8'),
+    embedding: arrow.vectorFromArray(ids.map(id => id === 2 ? null : [id, 1.5, -2]), embedding),
+    wide: arrow.vectorFromArray(ids.map(id => 9007199254740992n + BigInt(id)), 'int64'),
+  }, arrow.schema([
+    arrow.field('id', 'int32', false),
+    arrow.field('name', 'utf8', true),
+    arrow.field('embedding', embedding, true),
+    arrow.field('wide', 'int64', false),
+  ]));
 }
 
 test('Lance reads projected Arrow vectors, nullable embeddings and exact integers', async t => {
@@ -81,15 +81,15 @@ test('Lance rejects conflicting options and cancels before opening a dataset', a
 test('Lance preserves pre-epoch dates, nanoseconds and signed decimal coefficients', async t => {
   const {spark, storage, path} = await fixture(t);
   const fields = [
-    ['day', new DateDay(), Int32Array.of(-1, 1)],
-    ['stamp', new TimestampNanosecond('UTC'), BigInt64Array.of(-123n, 1577836800123456789n)],
-    ['time', new TimeMicrosecond(), BigInt64Array.of(123n, 456n)],
-    ['amount', new Decimal(2, 12, 128), Uint32Array.of(-123, -1, -1, -1, 123, 0, 0, 0)],
+    ['day', 'date32', Int32Array.of(-1, 1)],
+    ['stamp', arrow.timestamp('ns', 'UTC'), BigInt64Array.of(-123n, 1577836800123456789n)],
+    ['time', ({ kind: 'time', unit: 'us' }), BigInt64Array.of(123n, 456n)],
+    ['amount', arrow.decimal(12, 2, 128), [-123n, 123n]],
   ];
-  const schema = new Schema(fields.map(([name, type]) => new Field(name, type, false)));
+  const schema = arrow.schema(fields.map(([name, type]) => arrow.field(name, type, false)));
   const columns = Object.fromEntries(fields.map(([name, type, data]) =>
-    [name, makeVector(makeData({type, data, length: 2}))]));
-  await createLanceDataset(storage, new Table(schema, columns));
+    [name, arrow.vectorFromArray(data, type)]));
+  await createLanceDataset(storage, arrow.tableFromArrays(columns, schema));
   const rows = await spark.read.lance(path, {batchSize: 1}).collect();
   assert.deepEqual(rows[0], [
     {kind:'date', day:-1}, {kind:'timestamp', epochNanoseconds:-123n, withTimeZone:true},

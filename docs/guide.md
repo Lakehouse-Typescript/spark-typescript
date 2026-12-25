@@ -528,7 +528,7 @@ registered provider in a single SQL INSERT. Each call appends its input once.
 Install the Spark Connect client and its Arrow dependency:
 
 ```sh
-npm install spark-typescript spark-sql ts-spark-connector apache-arrow
+npm install spark-typescript spark-sql ts-spark-connector arrow-typescript
 ```
 
 Connect to a running Spark Connect server with the `spark-typescript/connect`
