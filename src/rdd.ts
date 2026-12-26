@@ -38,7 +38,7 @@ import {
 } from './rows.js';
 import { pipeCommandArguments, pipePartition } from './pipe.js';
 import { keyStructure, SparkKeyMap } from './key-map.js';
-import { compareValues, sortValues } from './ordering.js';
+import { compareValues, mergeOrderedCandidates, orderedCandidates } from './ordering.js';
 import { numericPartitionStats, StatCounter } from './statistics.js';
 import { copiedRows, copyCachedRow, copyLocalAccumulator, copyShuffleValue } from './shuffle-value.js';
 import { parseMemoryLimitBytes } from './memory.js';
@@ -1438,39 +1438,28 @@ export class RDD<T> {
         this.numPartitions,
         [this],
         (partitionId, evaluation) => new RowStream(deferredRows(async () => {
-          const candidates: T[] = [];
-          await drainRows(parent.computePartition(partitionId, evaluation), evaluation.signal,
-            (value) => addOrderedCandidate(candidates, value, count, orderedCompare));
-          return arrayRows(sortValues(candidates, orderedCompare));
+          const candidates = orderedCandidates(count, orderedCompare);
+          await drainRows(parent.computePartition(partitionId, evaluation),
+            evaluation.signal, candidates.add);
+          return arrayRows(candidates.finish());
         })),
         undefined,
         remotePlan,
       );
-      const partials = await partialRDD.collect(options);
-      const result: T[] = [];
-      for (const partial of partials) {
-        addOrderedCandidate(result, partial, count, orderedCompare);
-      }
-      return sortValues(result, orderedCompare);
+      const partials = await partialRDD.collectPartitions(options);
+      return mergeOrderedCandidates(partials, count, orderedCompare);
     }
     const partials = await this.context.runJob(
       this,
       async (task, values) => {
-        const partitionRows: T[] = [];
-        await drainRows(values, task.signal,
-          (value) => addOrderedCandidate(partitionRows, value, count, orderedCompare));
-        return sortValues(partitionRows, orderedCompare);
+        const candidates = orderedCandidates(count, orderedCompare);
+        await drainRows(values, task.signal, candidates.add);
+        return candidates.finish();
       },
       undefined,
       options,
     );
-    const result: T[] = [];
-    for (const partial of partials) {
-      for (const value of partial) {
-        addOrderedCandidate(result, value, count, orderedCompare);
-      }
-    }
-    return this._separateFromCache(sortValues(result, orderedCompare));
+    return this._separateFromCache(mergeOrderedCandidates(partials, count, orderedCompare));
   }
 
   async top(
@@ -2265,41 +2254,6 @@ async function foldPartition<T, U>(
 function cloneSeed<T>(seed: T): T {
   if (seed === undefined || seed === null || typeof seed !== 'object') return seed;
   return copyLocalAccumulator(seed);
-}
-
-function addOrderedCandidate<T>(
-  heap: T[],
-  value: T,
-  limit: number,
-  compare: (left: T, right: T) => number,
-): void {
-  if (heap.length < limit) {
-    heap.push(value);
-    let index = heap.length - 1;
-    while (index > 0) {
-      const parent = Math.floor((index - 1) / 2);
-      if (compare(heap[index] as T, heap[parent] as T) <= 0) break;
-      [heap[parent], heap[index]] = [heap[index] as T, heap[parent] as T];
-      index = parent;
-    }
-    return;
-  }
-
-  if (compare(value, heap[0] as T) >= 0) return;
-  heap[0] = value;
-  let parent = 0;
-  for (;;) {
-    const left = parent * 2 + 1;
-    if (left >= heap.length) return;
-    const right = left + 1;
-    const worse = right < heap.length &&
-        compare(heap[left] as T, heap[right] as T) < 0
-      ? right
-      : left;
-    if (compare(heap[worse] as T, heap[parent] as T) <= 0) return;
-    [heap[parent], heap[worse]] = [heap[worse] as T, heap[parent] as T];
-    parent = worse;
-  }
 }
 
 /** Removes a directory to which cancelled tasks may still be writing. */

@@ -5,7 +5,7 @@ import { invalidArgument, SparkError } from './errors.js';
 import { randomUUID } from 'node:crypto';
 import { deserialize, serialize } from 'node:v8';
 import { keyStructure, SparkKeyMap } from './key-map.js';
-import { compareValues as compareDefaultKeys, sortValues } from './ordering.js';
+import { compareValues as compareDefaultKeys, orderedCandidates } from './ordering.js';
 import { sliceStart } from './context-config.js';
 import { pipePartition } from './pipe.js';
 import type { PipeOptions, PipeTextEncoding } from './pipe.js';
@@ -865,11 +865,9 @@ function remoteOperationRows(
         return operation.ascending === false ? -compared : compared;
       };
       return deferredRows(async () => {
-        const candidates: unknown[] = [];
-        await drainRows(new RowStream(parent), signal, (value) => {
-          addRemoteOrderedCandidate(candidates, value, operation.limit!, compare);
-        });
-        return arrayRows(sortValues(candidates, compare), signal);
+        const candidates = orderedCandidates(operation.limit!, compare);
+        await drainRows(new RowStream(parent), signal, candidates.add);
+        return arrayRows(candidates.finish(), signal);
       });
     }
     case 'combineByKey': {
@@ -951,41 +949,6 @@ async function exactSampleRows(
     left.stratum - right.stratum || left.drawIndex - right.drawIndex,
   );
   return arrayRows(selected.map(({ pair }) => pair), signal);
-}
-
-function addRemoteOrderedCandidate<T>(
-  heap: T[],
-  value: T,
-  limit: number,
-  compare: (left: T, right: T) => number,
-): void {
-  if (heap.length < limit) {
-    heap.push(value);
-    let index = heap.length - 1;
-    while (index > 0) {
-      const parent = Math.floor((index - 1) / 2);
-      if (compare(heap[index] as T, heap[parent] as T) <= 0) break;
-      [heap[parent], heap[index]] = [heap[index] as T, heap[parent] as T];
-      index = parent;
-    }
-    return;
-  }
-
-  if (compare(value, heap[0] as T) >= 0) return;
-  heap[0] = value;
-  let parent = 0;
-  for (;;) {
-    const left = parent * 2 + 1;
-    if (left >= heap.length) return;
-    const right = left + 1;
-    const worse = right < heap.length &&
-        compare(heap[left] as T, heap[right] as T) < 0
-      ? right
-      : left;
-    if (compare(heap[worse] as T, heap[parent] as T) <= 0) return;
-    [heap[parent], heap[worse]] = [heap[worse] as T, heap[parent] as T];
-    parent = worse;
-  }
 }
 
 export function getRemoteBroadcastCaptures(

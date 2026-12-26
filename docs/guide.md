@@ -596,6 +596,8 @@ points re-export the clients maintained by `spark-sql`.
 - Run `collect`, `collectPartitions`, `count`, `countByValue`, `first`, `take`, `takeOrdered`,
   `reduce`, `fold`, `aggregate`, `treeReduce`, `treeAggregate`, `foreach`,
   and `foreachPartition` actions.
+- `takeOrdered(n)` and `top(n)` break ties by partition index, then by row order
+  within the partition. Earlier rows win ties at the cutoff in both directions.
 - Summarize numeric RDDs with `sum()`, `mean()`, `stats()`, `variance()`,
   `sampleVariance()`, `stdev()`, and `sampleStdev()`. `histogram()` accepts a
   bucket count or increasing bounds and returns bounds and bigint counts. The

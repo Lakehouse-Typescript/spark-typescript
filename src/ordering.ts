@@ -172,3 +172,81 @@ export function sortValues<T>(values: T[], compare: (left: T, right: T) => numbe
     .sort((left, right) => compare(left.value, right.value))
     .map(({ value }) => value);
 }
+
+/**
+ * Keep the first rows among ties using stable sorts of bounded batches.
+ * After each trim the row at limit - 1 is a cutoff for the next batch.
+ */
+export function orderedCandidates<T>(limit: number, compare: (left: T, right: T) => number) {
+  let values: T[] = [];
+
+  function trim(): void {
+    values = sortValues(values, compare);
+    values.length = limit;
+  }
+
+  function add(value: T): void {
+    if (values.length < limit) {
+      values.push(value);
+      if (values.length === limit && limit > 1) trim();
+      return;
+    }
+    // A later tie cannot displace any of the first limit rows.
+    if (compare(value, values[limit - 1]!) < 0) {
+      if (limit === 1) values[0] = value;
+      else {
+        values.push(value);
+        if (values.length === limit * 2) trim();
+      }
+    }
+  }
+
+  function finish(): T[] {
+    if (values.length < limit) return sortValues(values, compare);
+    if (values.length > limit) trim();
+    return values;
+  }
+  return { add, finish };
+}
+
+/** Merge sorted partition results, preferring the earlier partition for equal rows. */
+export function mergeOrderedCandidates<T>(
+  partitions: readonly T[][],
+  limit: number,
+  compare: (left: T, right: T) => number,
+): T[] {
+  type Head = { rows: T[]; partition: number; index: number };
+  const heads: Head[] = [];
+  for (const [partition, rows] of partitions.entries()) {
+    if (rows.length) heads.push({ rows, partition, index: 0 });
+  }
+  const rank = (a: Head, b: Head) =>
+    compare(a.rows[a.index]!, b.rows[b.index]!) || a.partition - b.partition;
+  function siftDown(index: number): void {
+    const entry = heads[index]!;
+    for (;;) {
+      let child = index * 2 + 1;
+      if (child >= heads.length) break;
+      if (child + 1 < heads.length && rank(heads[child + 1]!, heads[child]!) < 0) child++;
+      if (rank(entry, heads[child]!) <= 0) break;
+      heads[index] = heads[child]!;
+      index = child;
+    }
+    heads[index] = entry;
+  }
+
+  for (let i = Math.floor(heads.length / 2) - 1; i >= 0; i--) siftDown(i);
+  const result: T[] = [];
+  while (heads.length) {
+    const first = heads[0]!;
+    result.push(first.rows[first.index++]!);
+    if (result.length === limit) break;
+    if (first.index === first.rows.length) {
+      const last = heads.pop()!;
+      if (!heads.length) break;
+      heads[0] = last;
+    }
+    siftDown(0);
+  }
+  return result;
+}

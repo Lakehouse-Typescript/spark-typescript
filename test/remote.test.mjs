@@ -756,6 +756,35 @@ test('remote ordered actions merge bounded worker candidates', async () => {
   });
 });
 
+test('ordered actions keep the earliest tied rows across partitions and workers', async () => {
+  await withRemoteContext(async (remote) => {
+    const local = new SparkContext(new SparkConf().setMaster('local[2]'));
+    try {
+      for (const context of [local, remote]) {
+        const byScore = context.task((a, b) => a.score - b.score);
+        for (const partitions of [1, 2, 3]) {
+          for (const action of ['takeOrdered', 'top']) {
+            const rows = [2, 2, action === 'top' ? 3 : 1].map((score, id) => ({ score, id }));
+            const values = context.parallelize(rows, partitions);
+            assert.deepEqual(await values[action](2, byScore), [rows[2], rows[0]]);
+          }
+        }
+        const rows = Array.from({ length: 257 }, (_, id) => ({ score: id * 7 % 11, id }));
+        const values = context.parallelize(rows, 5);
+        assert.deepEqual(await values.takeOrdered(37, byScore), rows.toSorted(byScore).slice(0, 37));
+        assert.deepEqual(await values.top(37, byScore),
+          rows.toSorted((a, b) => byScore(b, a)).slice(0, 37));
+        // Repeatedly replace a full batch, including ties across batch boundaries.
+        const increasing = rows.map(({ id }) => ({ id, score: Math.floor(id / 3) }));
+        assert.deepEqual(await context.parallelize(increasing, 2).top(8, byScore),
+          increasing.toSorted((a, b) => b.score - a.score).slice(0, 8));
+      }
+    } finally {
+      await local.stop();
+    }
+  });
+});
+
 test('ordered actions honor comparators for undefined values in both execution modes', async () => {
   await withRemoteContext(async (remote) => {
     const local = new SparkContext(new SparkConf().setMaster('local[2]'));
