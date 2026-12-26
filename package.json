@@ -1,6 +1,6 @@
 {
   "name": "spark-typescript",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Build partitioned data pipelines in TypeScript with a Spark-inspired RDD API and local or remote workers.",
   "keywords": [
     "spark",
