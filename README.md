@@ -407,11 +407,27 @@ additional join predicates and explicit resource budgets locally.
 
 ## Set up SQL and worker requests
 
-| Import | Packages to install alongside `spark-typescript` |
+Choose the command for the entry point you use. Local SQL needs only
+`spark-typescript` and `spark-sql`.
+
+| Import | Install |
 | --- | --- |
-| `spark-typescript/sql` | `spark-sql` |
-| `spark-typescript/connect` | `spark-sql` and `ts-spark-connector` |
-| `spark-typescript/thrift` | `spark-sql` and `hive-driver` |
+| `spark-typescript/sql` | `npm install spark-typescript spark-sql` |
+| `spark-typescript/connect` | `npm install spark-typescript spark-sql ts-spark-connector arrow-typescript` |
+| `spark-typescript/thrift` | `npm install spark-typescript spark-sql hive-driver` |
+
+Check the selected adapter before connecting to a server. For Spark Connect, run
+
+```sh
+node --input-type=module -e "await import('spark-typescript/connect')"
+```
+
+For Thrift, check both the adapter and its runtime driver. TypeScript also
+uses the driver's declarations.
+
+```sh
+node --input-type=module -e "await import('spark-typescript/thrift'); await import('hive-driver')"
+```
 
 The worker accepts request bodies up to 64 MiB by default. For an 8 MiB
 ingress budget, set `maxRequestBytes: 8 * 1024 * 1024` on the worker server.
