@@ -102,6 +102,7 @@ function keyPartitioner<K>(numPartitions: number, partition: KeyPartitioner<K>):
 }
 
 type PairRDDOptions<K, V> = RDDOptions<Pair<K, V>> & { readonly partitioner?: Partitioner<K> };
+type GroupedPair<K, V, W> = Pair<K, readonly [readonly V[], readonly W[]]>;
 
 interface CombineByKeyMapOutput<K, C> {
   readonly groups: ReadonlyMap<number, readonly SparkKeyEntry<K, C>[]>;
@@ -285,22 +286,31 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
   flatMapValues<U>(
     mapper: (value: V) => MaybePromise<SyncOrAsyncIterable<U>>,
   ): PairRDD<K, U> {
+    return this.#flatMapPairs<U>(([key, value]) => {
+      const expand = (values: SyncOrAsyncIterable<U>): RowStream<Pair<K, U>> =>
+        new RowStream(mapRows(rowsOf(values), (item) => [key, item] as const));
+      const mapped = mapper(value);
+      return isPromiseLike(mapped) ? Promise.resolve(mapped).then(expand) : expand(mapped);
+    }, mapper);
+  }
+
+  /** Keep the partitioner when every output retains the input key. */
+  #flatMapPairs<U>(
+    expand: (pair: Pair<K, V>) => MaybePromise<SyncOrAsyncIterable<Pair<K, U>>>,
+    valuesMapper?: (value: V) => MaybePromise<SyncOrAsyncIterable<U>>,
+  ): PairRDD<K, U> {
     const parent = this;
-    const remotePlan = this.withRemoteOperation('flatMapValues', mapper);
+    // Workers can run a join directly, but flatMapValues needs the original user callback.
+    const remotePlan = valuesMapper === undefined
+      ? this.withRemoteOperation('flatMap', expand)
+      : this.withRemoteOperation('flatMapValues', valuesMapper);
     return this.context._createPairRDD(INTERNAL_FACTORY_TOKEN, {
       name: 'MapPartitionsRDD',
       numPartitions: this.numPartitions,
       ...(this.partitioner === null ? {} : { partitioner: this.partitioner }),
       dependencies: [{ rdd: this as RDD<unknown>, kind: 'narrow' }],
       computePartition: (partitionId, evaluation) => new RowStream(flatMapRows(
-        parent._rows(partitionId, evaluation),
-        ([key, value]): MaybePromise<RowStream<Pair<K, U>>> => {
-          const expand = (values: SyncOrAsyncIterable<U>): RowStream<Pair<K, U>> =>
-            new RowStream(mapRows(rowsOf(values), (item) => [key, item] as const));
-          const mapped = mapper(value);
-          return isPromiseLike(mapped) ? Promise.resolve(mapped).then(expand) : expand(mapped);
-        },
-        evaluation.signal,
+        parent._rows(partitionId, evaluation), expand, evaluation.signal,
       )),
       ...(remotePlan === undefined ? {} : { remotePlan }),
     });
@@ -846,17 +856,17 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
     other: PairRDD<K, W>,
     numPartitions = Math.max(1, this.numPartitions, other.numPartitions),
   ): PairRDD<K, readonly [V, W]> {
-    const expand = (group: readonly [readonly V[], readonly W[]]) => {
-      const output: (readonly [V, W])[] = [];
-      for (const leftValue of group[0]) {
-        for (const rightValue of group[1]) {
-          output.push([leftValue, rightValue]);
-        }
+    const expand = function* (
+      [key, [left, right]]: GroupedPair<K, V, W>,
+    ): Iterable<Pair<K, readonly [V, W]>> {
+      // A single key can have billions of matches. Emit keyed pairs on demand.
+      if (right.length === 0) return;
+      for (const leftValue of left) {
+        for (const rightValue of right) yield [key, [leftValue, rightValue]];
       }
-      return output;
     };
     return this.cogroup(other, numPartitions)
-      .flatMapValues(taskIfRemote(this.context, expand));
+      .#flatMapPairs(taskIfRemote(this.context, expand));
   }
 
   cogroup<W>(
@@ -913,20 +923,18 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
     numPartitions = Math.max(1, this.numPartitions, other.numPartitions),
   ): PairRDD<K, readonly [V, Option<W>]> {
     const noneValue = none;
-    const expand = (group: readonly [readonly V[], readonly W[]]) => {
-      const output: (readonly [V, Option<W>])[] = [];
-      for (const leftValue of group[0]) {
-        if (group[1].length === 0) output.push([leftValue, noneValue]);
-        else {
-          for (const rightValue of group[1]) {
-            output.push([leftValue, Object.freeze({ _tag: 'Some' as const, value: rightValue })]);
-          }
+    const expand = function* (
+      [key, [left, right]]: GroupedPair<K, V, W>,
+    ): Iterable<Pair<K, readonly [V, Option<W>]>> {
+      for (const leftValue of left) {
+        if (right.length === 0) yield [key, [leftValue, noneValue]];
+        for (const rightValue of right) {
+          yield [key, [leftValue, Object.freeze({ _tag: 'Some' as const, value: rightValue })]];
         }
       }
-      return output;
     };
     return this.cogroup(other, numPartitions)
-      .flatMapValues(taskIfRemote(this.context, expand, { noneValue }));
+      .#flatMapPairs(taskIfRemote(this.context, expand, { noneValue }));
   }
 
   rightOuterJoin<W>(
@@ -934,23 +942,18 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
     numPartitions = Math.max(1, this.numPartitions, other.numPartitions),
   ): PairRDD<K, readonly [Option<V>, W]> {
     const noneValue = none;
-    const expand = (group: readonly [readonly V[], readonly W[]]) => {
-      const output: (readonly [Option<V>, W])[] = [];
-      for (const rightValue of group[1]) {
-        if (group[0].length === 0) output.push([noneValue, rightValue]);
-        else {
-          for (const leftValue of group[0]) {
-            output.push([
-              Object.freeze({ _tag: 'Some' as const, value: leftValue }),
-              rightValue,
-            ]);
-          }
+    const expand = function* (
+      [key, [left, right]]: GroupedPair<K, V, W>,
+    ): Iterable<Pair<K, readonly [Option<V>, W]>> {
+      for (const rightValue of right) {
+        if (left.length === 0) yield [key, [noneValue, rightValue]];
+        for (const leftValue of left) {
+          yield [key, [Object.freeze({ _tag: 'Some' as const, value: leftValue }), rightValue]];
         }
       }
-      return output;
     };
     return this.cogroup(other, numPartitions)
-      .flatMapValues(taskIfRemote(this.context, expand, { noneValue }));
+      .#flatMapPairs(taskIfRemote(this.context, expand, { noneValue }));
   }
 
   fullOuterJoin<W>(
@@ -958,36 +961,30 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
     numPartitions = Math.max(1, this.numPartitions, other.numPartitions),
   ): PairRDD<K, readonly [Option<V>, Option<W>]> {
     const noneValue = none;
-    const expand = (group: readonly [readonly V[], readonly W[]]) => {
-      const output: (readonly [Option<V>, Option<W>])[] = [];
-      if (group[0].length === 0) {
-        for (const rightValue of group[1]) {
-          output.push([
-            noneValue,
-            Object.freeze({ _tag: 'Some' as const, value: rightValue }),
-          ]);
+    const expand = function* (
+      [key, [left, right]]: GroupedPair<K, V, W>,
+    ): Iterable<Pair<K, readonly [Option<V>, Option<W>]>> {
+      if (left.length === 0) {
+        for (const rightValue of right) {
+          yield [key, [noneValue, Object.freeze({ _tag: 'Some' as const, value: rightValue })]];
         }
-      } else if (group[1].length === 0) {
-        for (const leftValue of group[0]) {
-          output.push([
-            Object.freeze({ _tag: 'Some' as const, value: leftValue }),
-            noneValue,
-          ]);
+      } else if (right.length === 0) {
+        for (const leftValue of left) {
+          yield [key, [Object.freeze({ _tag: 'Some' as const, value: leftValue }), noneValue]];
         }
       } else {
-        for (const leftValue of group[0]) {
-          for (const rightValue of group[1]) {
-            output.push([
+        for (const leftValue of left) {
+          for (const rightValue of right) {
+            yield [key, [
               Object.freeze({ _tag: 'Some' as const, value: leftValue }),
               Object.freeze({ _tag: 'Some' as const, value: rightValue }),
-            ]);
+            ]];
           }
         }
       }
-      return output;
     };
     return this.cogroup(other, numPartitions)
-      .flatMapValues(taskIfRemote(this.context, expand, { noneValue }));
+      .#flatMapPairs(taskIfRemote(this.context, expand, { noneValue }));
   }
 
   subtractByKey<W>(

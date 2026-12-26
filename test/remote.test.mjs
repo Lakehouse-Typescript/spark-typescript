@@ -1042,6 +1042,18 @@ test('remote cogroup and joins shuffle both inputs to reducer workers', async ()
         .map(([key, value]) => [key.id, value]),
       [['left-only', 5]],
     );
+
+    // Stop partway through a group, after crossing the first inner loop.
+    const a = context.parallelizePairs([['k', 1], ['k', 2]], 2);
+    const b = context.parallelizePairs([['k', 'x'], ['k', 'y']], 2);
+    assert.deepEqual(await a.join(b, 1).take(3), [
+      ['k', [1, 'x']], ['k', [1, 'y']], ['k', [2, 'x']],
+    ]);
+    assert.deepEqual(await a.rightOuterJoin(b, 1).take(3), [
+      ['k', [{ _tag: 'Some', value: 1 }, 'x']],
+      ['k', [{ _tag: 'Some', value: 2 }, 'x']],
+      ['k', [{ _tag: 'Some', value: 1 }, 'y']],
+    ]);
   });
 });
 

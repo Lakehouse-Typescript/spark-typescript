@@ -235,11 +235,34 @@ test('keyed aggregation and joins preserve all matching values', async () => {
       .mapToPair((pair) => pair);
     const right = context.parallelize([['k', 'a'], ['k', 'b']], 2)
       .mapToPair((pair) => pair);
-    const joined = await left.join(right).collect();
-    assert.deepEqual(
-      joined.map(([key, values]) => [key, ...values]).sort(),
-      [['k', 1, 'a'], ['k', 1, 'b'], ['k', 2, 'a'], ['k', 2, 'b']],
-    );
+    const joined = left.join(right);
+    assert.equal(joined.partitioner.numPartitions, 2);
+    assert.deepEqual(await joined.collect(), [
+      ['k', [1, 'a']], ['k', [1, 'b']], ['k', [2, 'a']], ['k', [2, 'b']],
+    ]);
+  });
+});
+
+test('take(1) stops join expansion after the first pair of a key', async (t) => {
+  await withContext(async (context) => {
+    const left = context.parallelizePairs([['k', 1], ['k', 2]], 1);
+    const right = context.parallelizePairs([['k', 'a'], ['k', 'b']], 1);
+    // Both inputs must be shuffled. Only guard reads of the finished groups.
+    const groups = left.cogroup(right).mapValues(([a, b]) => {
+      for (const values of [a, b]) {
+        Object.defineProperty(values, 1, {
+          get() { assert.fail('read beyond the first match'); },
+        });
+      }
+      return [a, b];
+    });
+    t.mock.method(left, 'cogroup', () => groups);
+    const first = { _tag: 'Some', value: 1 };
+    const second = { _tag: 'Some', value: 'a' };
+    assert.deepEqual(await left.join(right).take(1), [['k', [1, 'a']]]);
+    assert.deepEqual(await left.leftOuterJoin(right).take(1), [['k', [1, second]]]);
+    assert.deepEqual(await left.rightOuterJoin(right).take(1), [['k', [first, 'a']]]);
+    assert.deepEqual(await left.fullOuterJoin(right).take(1), [['k', [first, second]]]);
   });
 });
 
