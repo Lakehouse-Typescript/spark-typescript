@@ -1,10 +1,8 @@
-# spark-typescript
+# Spark TypeScript — Distributed data pipelines
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Build partitioned data pipelines in TypeScript with a Spark-inspired RDD API and local or remote workers. Chain transformations to describe a computation, then run an action to evaluate the partitions.
 
-Build partitioned data pipelines in TypeScript with an API inspired by Apache
-Spark's RDD model. Transformations build lazy lineage, and actions evaluate it
-across local or remote workers.
+Node.js 22.15.0+ · [`spark-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 

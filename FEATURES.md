@@ -1,4 +1,6 @@
-# Spark features
+# Spark TypeScript features
+
+[Quick start](README.md#quick-start) · [spark-typescript](README.md)
 
 ## Build partitioned pipelines
 
