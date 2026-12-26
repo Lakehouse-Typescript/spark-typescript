@@ -50,6 +50,8 @@ your data source when you switch to `SparkSession` from `spark-typescript/sql`.
 
 | Read | Install alongside `spark-typescript` |
 | --- | --- |
+| [Hudi tables](#local-dataframe-writes) | `npm install spark-sql hudi-typescript` |
+| [Local Iceberg tables](#iceberg-catalogs) | `npm install spark-sql iceberg-typescript` |
 | [Delta tables](#delta-dataframes) | `npm install spark-sql delta-typescript` |
 | [Parquet files](#parquet-dataframes) | `npm install spark-sql parquet-typescript` |
 | [Lance datasets](#lance-dataframes) | `npm install spark-sql lance-typescript arrow-typescript` |
@@ -132,7 +134,7 @@ const totals = rows
 ```
 
 Use the format reader when the storage format comes from configuration.
-It accepts `iceberg`, `parquet`, `delta`, and `lance`. Grouped sums take column names and
+It accepts `iceberg`, `parquet`, `delta`, `hudi`, and `lance`. Grouped sums take column names and
 produce one result column per input, such as `sum(amount)`.
 
 ```ts
@@ -255,6 +257,85 @@ const positions = await remoteOrders.select('partition', '`offset`').limit(10).c
 
 Run `node scripts/test-kafka-reader.mjs ../kafka-platform` against a built
 Kafka Platform checkout to exercise a local two-partition broker.
+
+## Local DataFrame writes
+
+Use `frame.write` to save a DataFrame to a local directory. Install the
+packages for both formats from the reader table above. This example reads a
+Hudi snapshot and appends one batch of country totals to Delta.
+
+```ts
+import { SparkSession } from 'spark-typescript/sql'
+
+const spark = SparkSession.builder().master('local[4]').getOrCreate()
+try {
+  const revenue = spark.read.hudi('./orders')
+    .filter("status = 'completed'")
+    .groupBy('country').sum('amount')
+  await revenue.write.format('delta').mode('append')
+    .options({ txnAppId: 'country-revenue', txnVersion: 1n })
+    .save('./revenue')
+} finally {
+  await spark.stop()
+}
+```
+
+Reuse a transaction version for a retry of the same input. Increase it for
+each new batch. A fresh snapshot includes earlier orders, so use incremental
+input for successive batches or overwrite the totals with each full snapshot.
+
+The driver streams the query into the selected writer. Parquet is the
+default. New tables take their schema from the DataFrame. Use
+`.partitionBy('region')` to choose identity partitioning on creation.
+The default mode is `errorifexists`. Choose `ignore` to skip an existing
+destination, `append` to add data, or `overwrite` to replace it. Pass
+`{ signal }` as the second argument to `save` for cancellation.
+
+| Format | Write behavior |
+| --- | --- |
+| Delta | Native transactions. Providers with `overwriteBatches` support streaming replacement, `maxRowsPerFile`, `maxBufferedBytes`, `maxActivePartitions`, `targetFileSizeBytes` and append `retries`. Earlier providers support replacements up to 100,000 rows. |
+| Iceberg | Local tables use the native partition spec and snapshot commits. Use `writeTo(name).append()` or `writeTo(name).overwritePartitions()` for registered or catalog tables. |
+| Hudi | Supply `recordKey` on creation. Choose `orderingFields` for event ordering and `tableType` for copy-on-write or merge-on-read. Append mode defaults to upsert. |
+| Parquet | Use a dedicated dataset directory. `compression` and `maxRowsPerFile` control file encoding and size. Readers may see individual files arrive during an append. |
+
+For Hudi, set `operation` to `insert` or `bulk_insert` for streaming ingestion
+of new records. Upserts retain incoming rows for deduplication and deletes
+retain keys. Use `insert_overwrite` for incoming partitions or
+`insert_overwrite_table` for the whole table. Read changes from a starting
+instant or read compacted base files with `queryType: 'read_optimized'`.
+
+```ts
+await orders.write.format('hudi').mode('append')
+  .options({ recordKey: 'id', orderingFields: 'ts', tableType: 'MERGE_ON_READ' })
+  .save('./orders')
+const changes = spark.read.hudi('./orders', {
+  queryType: 'incremental', beginInstantTime, endInstantTime,
+})
+await spark.compactHudi('./orders')
+```
+
+Run `node scripts/test-delta-sql.mjs /path/to/built-delta` to exercise
+SQL inserts, updates, deletes, merges, time travel and full replacement
+against a local build that exports `writableDeltaSource`.
+
+### Check the files with Apache Spark
+
+After building the package, run `node scripts/lakehouse-fixtures.mjs ./fixtures`
+with a fresh directory. The script writes 10,001 rows in each format. Run
+the verifier with PySpark and the matching connector jars in each environment.
+
+```sh
+python scripts/verify-lakehouse.py delta ./fixtures --jars "$DELTA_SPARK,$DELTA_STORAGE"
+python scripts/verify-lakehouse.py iceberg ./fixtures --jars "$ICEBERG_RUNTIME"
+python scripts/verify-lakehouse.py hudi ./fixtures --jars "$HUDI_BUNDLE"
+python scripts/verify-lakehouse.py parquet ./fixtures
+```
+
+The verifier checks row count, distinct IDs, ID range, checksum and the
+Unicode city assigned to every ID. Add `--write-back` to each Python command
+to create JVM tables, then run
+`node scripts/lakehouse-fixtures.mjs ./fixtures --read-back` to check those
+tables with the TypeScript readers. These checks run separately from CI.
 
 ## Delta DataFrames
 

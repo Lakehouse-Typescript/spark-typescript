@@ -95,14 +95,18 @@ interface FilePlan {
   fields: IcebergField[];
 }
 
-async function* pathsFor(context: SparkContext, paths: readonly string[], signal: AbortSignal) {
+async function* pathsFor(context: SparkContext, paths: readonly string[], signal: AbortSignal): AsyncGenerator<string> {
   for (const path of paths) {
     signal.throwIfAborted();
     const location = context._location(path);
     if (typeof location === 'string' && (await stat(location)).isDirectory()) {
       const entries = await readdir(location, { withFileTypes: true });
-      yield* entries.filter(entry => entry.isFile() && !/^[._]/.test(entry.name) && /\.parquet$/i.test(entry.name))
-        .map(entry => join(location, entry.name)).sort();
+      for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+        if (/^[._]/.test(entry.name) && !(entry.isDirectory() && entry.name.includes('='))) continue;
+        const child = join(location, entry.name);
+        if (entry.isDirectory() && entry.name.includes('=')) yield* pathsFor(context, [child], signal);
+        else if (entry.isFile() && /\.parquet$/i.test(entry.name)) yield child;
+      }
     } else if (typeof location !== 'string' && path.endsWith('/')) {
       const entries = await location.fs.list(location.path, signal);
       yield* entries.filter(entry => !/(?:^|\/)[._]/.test(entry) && /\.parquet$/i.test(entry))

@@ -32,7 +32,12 @@ export type PartitionIntegerExpression = {
 );
 
 /** The local evaluator must handle an expression outside its integer range. */
-export class PartitionExpressionFallback extends Error {}
+export class PartitionExpressionFallback extends Error {
+  readonly code = 'PARTITION_EXPRESSION_FALLBACK';
+  constructor() {
+    super('Partition expression is outside the integer range. Evaluate it locally.');
+  }
+}
 
 export interface PartitionAggregation {
   readonly filter?: PartitionPredicate;

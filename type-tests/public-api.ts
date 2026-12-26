@@ -184,6 +184,12 @@ const session = SparkSession.builder()
   .getOrCreate();
 const lanceFrame: DataFrame = session.read.lance('items.lance', { versionAsOf: 2n, batchSize: 128 });
 const deltaFrame: DataFrame = session.read.delta('orders', { versionAsOf: 3n, batchSize: 128 });
+const changes: DataFrame = session.read.hudi('./orders', {queryType: 'incremental', beginInstantTime: '20260101000000000'});
+const deltaWrite: Promise<void> = changes.write.format('delta').mode('append').partitionBy('region')
+  .options({txnAppId: 'orders', txnVersion: 42n}).option('maxRowsPerFile', 10000).save('./out', {signal: new AbortController().signal});
+void deltaWrite;
+void session.compactHudi('./orders');
+void changes.writeTo('wh.sales.orders_copy').overwritePartitions();
 const datedDelta: DataFrame = session.read.delta('orders', { timestampAsOf: new Date() });
 const loadedFrame: DataFrame = session.read.format('iceberg').load('wh.sales.orders');
 const groupedSums: DataFrame = loadedFrame.groupBy('region').sum('amount', 'tax');

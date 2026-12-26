@@ -1,4 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
+import { DataFrameWriter } from './frame-writer.js';
+import type { HudiReadOptions } from './hudi-source.js';
+export { DataFrameWriter, type SaveMode, type WriteOption } from './frame-writer.js';
+export type { HudiReadOptions } from './hudi-source.js';
 import type { KafkaReadOptions } from './kafka-source.js';
 export type { KafkaReadOptions } from './kafka-source.js';
 export type { KafkaReadClient } from './kafka-partition.js';
@@ -169,6 +173,7 @@ export class SparkSession {
       this._assertActive();
       switch (format.trim().toLowerCase()) {
         case 'lance': return { load: path => this.read.lance(path) };
+        case 'hudi': return { load: path => this.read.hudi(path) };
         case 'delta': return { load: path => this.read.delta(path) };
         case 'iceberg': return { load: name => this.read.iceberg(name) };
         case 'parquet': return { load: path => this.read.parquet(path) };
@@ -229,6 +234,21 @@ export class SparkSession {
         session.register('lance_input', (await source(signal)).provider);
         return session;
       }, async ({signal}) => (await source(signal)).count());
+    },
+    hudi: (path: string, options: HudiReadOptions = {}): DataFrame => {
+      this._assertActive();
+      if (!path.trim()) throw invalidArgument('Hudi path must not be empty');
+      const settings = { ...options };
+      return new DataFrame(this, 'SELECT * FROM hudi_input', {}, async signal => {
+        const active = this.sparkContext._outputSignal(signal);
+        active.throwIfAborted();
+        const { hudiSource } = await import('./hudi-source.js');
+        const session = new SqlSession(this.#sqlOptions);
+        const location = this.sparkContext._location(path);
+        if (typeof location !== 'string') throw invalidArgument('Hudi reads require local storage');
+        session.register('hudi_input', await hudiSource(location, settings, active));
+        return session;
+      });
     },
     delta: (path: string | URL, options: DeltaReadOptions = {}): DataFrame => {
       this._assertActive();
@@ -293,6 +313,12 @@ export class SparkSession {
       };
       return new DataFrame(this, 'SELECT * FROM iceberg_input', {}, typeof table === 'string'
         ? async signal => {
+            if (/^(?:[./]|file:)/.test(table) || table.includes('/') || !table.includes('.')) {
+              const { LocalTable } = await import('iceberg-typescript/table');
+              const location = this.sparkContext._location(table);
+              if (typeof location !== 'string') throw invalidArgument('Iceberg path reads require local storage');
+              return open(await LocalTable.open(location) as unknown as IcebergScanTable);
+            }
             const handle = await this.sparkContext._loadIcebergTable(table, signal);
             if (!('scanColumns' in handle) || typeof handle.scanColumns !== 'function') {
               throw invalidArgument('The Iceberg catalog table must support column scans');
@@ -304,18 +330,36 @@ export class SparkSession {
     },
   };
 
+  /** Compact a merge-on-read table using Hudi's native timeline. */
+  async compactHudi(path: string, options: { signal?: AbortSignal } = {}): Promise<void> {
+    this._assertWritable();
+    const signal = this.sparkContext._outputSignal(options.signal);
+    signal.throwIfAborted();
+    const location = this.sparkContext._location(path);
+    if (!path.trim() || typeof location !== 'string') throw invalidArgument('Expected a local Hudi path');
+    const { openTable } = await import('hudi-typescript');
+    await (await openTable(location, {signal})).compact({signal});
+  }
+
   table(name: string): DataFrame {
     return this.sql(`SELECT * FROM ${quoteIdentifier(name)}`);
   }
 
   /** @internal */
-  async _appendDataFrame(frame: DataFrame, name: string, signal?: AbortSignal) {
+  _assertWritable() {
     this._assertActive();
-    signal?.throwIfAborted();
     if (this.#sqlOptions.access === 'restricted') {
       throw new SqlError('ACCESS_DENIED', 'Restricted sessions do not execute SQL writes');
     }
-    let target = this.#tables.get(identifierKey(name))?.provider;
+  }
+
+  /** @internal */
+  async _writeDataFrame(frame: DataFrame, name: string, signal?: AbortSignal,
+    operation: 'append' | 'overwrite' | 'partitions' = 'append', provider?: TableProvider) {
+    this._assertWritable();
+    signal = this.sparkContext._outputSignal(signal);
+    signal.throwIfAborted();
+    let target = provider ?? this.#tables.get(identifierKey(name))?.provider;
     if (!target) {
       if (!name.includes('.')) throw invalidArgument(`Unknown destination table: ${name}`);
       const table = await this.sparkContext._loadIcebergTable(name, signal);
@@ -325,7 +369,7 @@ export class SparkSession {
       }
       target = writableIcebergSource(table as IcebergMutationTable);
     }
-    const input = await frame._bindForAction();
+    const input = await frame._bindForAction(signal);
     const columns = await input.schema();
     const names = columns.map(column => column.name);
     if (new Set(names.map(identifierKey)).size !== names.length) {
@@ -335,8 +379,9 @@ export class SparkSession {
     writer.register('output_table', target);
     writer.register('input_frame', input.asTableProvider(columns));
     const fields = names.map(quoteIdentifier).join(', ');
+    const clause = operation === 'partitions' ? ' PARTITIONS' : '';
     return writer.execute(
-      `INSERT INTO output_table (${fields}) SELECT * FROM input_frame`,
+      `INSERT ${operation === 'append' ? 'INTO' : 'OVERWRITE'} output_table (${fields})${clause} SELECT * FROM input_frame`,
       signal === undefined ? {} : { signal },
     );
   }
@@ -554,15 +599,23 @@ export class DataFrame {
   }
 
   /** @internal Resolve a lazy source once across schema discovery and execution. */
-  async _bindForAction(): Promise<DataFrame> {
-    if (typeof this.#sqlSession !== 'function') return this;
-    const sql = await this.#resolveSession(this.#readOptions().signal);
-    return new DataFrame(this.session, this.#query, this.#options, sql);
+  async _bindForAction(signal?: AbortSignal): Promise<DataFrame> {
+    if (!signal && typeof this.#sqlSession !== 'function') return this;
+    const options = this.#readOptions(signal);
+    const sql = await this.#resolveSession(options.signal);
+    return new DataFrame(this.session, this.#query, options, sql);
+  }
+
+  get write(): DataFrameWriter {
+    return new DataFrameWriter(this, this.#options.signal);
   }
 
   /** Append by column name to a registered provider or a qualified Iceberg table. */
   writeTo(name: string) {
-    return { append: () => this.session._appendDataFrame(this, name, this.#options.signal) };
+    return {
+      append: () => this.session._writeDataFrame(this, name, this.#options.signal),
+      overwritePartitions: () => this.session._writeDataFrame(this, name, this.#options.signal, 'partitions'),
+    };
   }
 
   select(...expressions: readonly string[]): DataFrame {
