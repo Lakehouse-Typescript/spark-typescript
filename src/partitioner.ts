@@ -28,11 +28,10 @@ function hashKey(value: unknown): number {
     case 'undefined': return 0;
     case 'boolean': return value ? 1231 : 1237;
     case 'number': return hashNumber(value);
-    case 'bigint': {
-      const low = Number(BigInt.asIntN(32, value));
-      const high = Number(BigInt.asIntN(32, value >> 32n));
-      return low ^ high;
-    }
+    case 'bigint':
+      // Only the low 64 bits participate, even for wider or negative keys.
+      numericBits.setBigInt64(0, value);
+      return numericBits.getInt32(0) ^ numericBits.getInt32(4);
     case 'string': return hashString(value);
     case 'symbol': return symbolHash(value);
     case 'function': return objectHash(value);
@@ -49,13 +48,14 @@ function hashString(value: string): number {
   return hash;
 }
 
+// Each worker can reuse one view since no callback runs between the write and reads.
+const numericBits = new DataView(new ArrayBuffer(8));
+
 function hashNumber(value: number): number {
-  if (Number.isInteger(value) && value <= 0x7fffffff && value >= -0x80000000) {
-    return value;
-  }
+  if ((value | 0) === value) return value;
   if (Number.isNaN(value)) return 0x7ff80000;
-  const bits = new BigUint64Array(new Float64Array([value]).buffer)[0] ?? 0n;
-  return Number(BigInt.asIntN(32, bits ^ (bits >> 32n)));
+  numericBits.setFloat64(0, value);
+  return numericBits.getInt32(0) ^ numericBits.getInt32(4);
 }
 
 const objectHashes = new WeakMap<object, number>();

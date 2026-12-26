@@ -9,6 +9,25 @@ import { compareValues, sortValues } from '../dist/ordering.js';
 import { copyShuffleValue } from '../dist/shuffle-value.js';
 import { structuralKey } from '../dist/structural-key.js';
 
+test('numeric keys keep their partition hashes across number and bigint writes', () => {
+  // Using 2^32 partitions exposes every bit of the hash used for shuffle buckets.
+  const keys = [
+    [0, 0], [-0, 0], [-1, 0xffffffff], [-1n, 0],
+    [0x7fffffff, 0x7fffffff], [-0x80000000, 0x80000000],
+    [0x80000000, 0x41e00000], [-0x80000001, 0xc1c00000],
+    [0.25, 0x3fd00000], [0x123456789abcdef0n, 0x88888888],
+    [-7.125, 0xc01c8000], [-0x123456789abcdef0n, 0x88888897],
+    [1_750_000_000_000, 0x4fb97742], [(1n << 164n) + 0x123456789abcdef0n, 0x88888888],
+    [Number.MIN_VALUE, 1], [-(1n << 150n) - 0x123456789abcdef0n, 0x88888897],
+    [Number.MAX_VALUE, 0x80100000], [NaN, 0x7ff80000],
+    [Infinity, 0x7ff00000], [-Infinity, 0xfff00000],
+  ];
+  for (const [key, hash] of keys) {
+    assert.equal(defaultPartition(key, 2 ** 32), hash, String(key));
+    assert.equal(defaultPartition(key, 31), (((hash | 0) % 31) + 31) % 31, String(key));
+  }
+});
+
 test('supported keys retain equality through serialization and partitioning', () => {
   const array = [1, , { nested: 'é€' }];
   array.label = 'tuple';
