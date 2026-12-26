@@ -635,9 +635,9 @@ points re-export the clients maintained by `spark-sql`.
   `destroy()` when it is no longer needed.
 - Use asynchronous callbacks when a task needs asynchronous I/O.
 
-## Differences from Apache Spark
+## Apache Spark compatibility
 
-Results are compared with Apache Spark 4.1.4. These differences are intentional:
+Use these results from comparisons with Apache Spark 4.1.4 when porting a job.
 
 - `textFile()` reads directories inside an input directory. Spark reports an error.
 - `histogram()` of an empty RDD returns empty bounds and counts, and `mean()`
