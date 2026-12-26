@@ -5,7 +5,7 @@ import { invalidArgument, SparkError } from './errors.js';
 import { keyStructure, SparkKeyMap, type SparkKeyEntry } from './key-map.js';
 import { defaultEntryPartition, defaultPartition } from './partitioner.js';
 import { compareValues as compareKeys } from './ordering.js';
-import { TaskContext, type EvaluationContext } from './execution.js';
+import { collectAsync, TaskContext, type EvaluationContext } from './execution.js';
 import {
   arrayRows,
   deferredRows,
@@ -78,6 +78,11 @@ export class HashPartitioner<K = unknown> implements Partitioner<K> {
     return other instanceof HashPartitioner && other.numPartitions === this.numPartitions &&
       other.getPartition === this.getPartition;
   }
+}
+
+function usesDefaultHash<K>(partitioner: Partitioner<K> | null | undefined): boolean {
+  return partitioner instanceof HashPartitioner &&
+    partitioner.getPartition === HashPartitioner.prototype.getPartition;
 }
 
 class FunctionPartitioner<K> implements Partitioner<K> {
@@ -506,8 +511,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
     const shuffleKey = Symbol('partitionBy');
     let remotePlan: RemoteRDDPlanProvider | undefined;
     if (this.context.isRemote) {
-      const defaultHash = supplied instanceof HashPartitioner &&
-        supplied.getPartition === HashPartitioner.prototype.getPartition;
+      const defaultHash = usesDefaultHash(supplied);
       const remotePartitioner = supplied === undefined
         ? partitioner === defaultPartition ? undefined : getRemoteTaskDescriptor(partitioner)
         : defaultHash ? undefined : getRemoteTaskDescriptor(supplied.getPartition);
@@ -1246,7 +1250,17 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
       undefined,
       remotePlan,
     );
-    return matches.collect(options);
+    // Custom partitioners may split structurally equal keys across partitions.
+    if (!usesDefaultHash(this.partitioner)) return matches.collect(options);
+
+    const target = defaultEntryPartition(keySet.records[0]!, this.numPartitions);
+    const [values] = await this.context.runJob(
+      matches,
+      (task, rows) => collectAsync(rows, task.signal),
+      [target],
+      options,
+    );
+    return matches._separateFromCache(values!);
   }
 
   async collectAsMap(options: { readonly signal?: AbortSignal } = {}): Promise<Map<K, V>> {

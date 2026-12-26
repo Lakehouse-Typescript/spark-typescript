@@ -103,6 +103,12 @@ transformations retain it, and `getPartition()` exposes the partition
 assignment. `HashPartitioner` uses the same structural hash as the default
 partitioning function.
 
+With the built-in hash partitioner, `lookup(key)` reads one output partition
+and checks key equality within it. A shuffle may still need all input
+partitions. For repeated lookups, cache the partitioned RDD and call
+`count()` once to fill the cache. RDDs with custom partitioners or no
+partitioner scan all partitions.
+
 ## Iceberg RDDs
 
 Pass an opened Iceberg table to a local Spark context. Each action plans the selected files once and streams rows through the RDD partitions. Iceberg applies the scan predicate, projection and deletes.
