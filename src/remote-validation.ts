@@ -235,7 +235,8 @@ function validateRemoteTaskPlan(
     }
     validateRemoteTaskPlan(source.left, source.leftPartitionId, depth + 1);
     validateRemoteTaskPlan(source.right, source.rightPartitionId, depth + 1);
-  } else if (source.kind === 'zip' || source.kind === 'zipPartitions') {
+  } else if (source.kind === 'zip' || source.kind === 'zipPartitions' ||
+      source.kind === 'intersection') {
     if (typeof source.leftPartitionId !== 'number' ||
       !Number.isSafeInteger(source.leftPartitionId) ||
       source.leftPartitionId !== partitionId ||
@@ -245,7 +246,7 @@ function validateRemoteTaskPlan(
       typeof source.outputPartitionId !== 'number' ||
       !Number.isSafeInteger(source.outputPartitionId) ||
       source.outputPartitionId !== partitionId) {
-      throw invalidArgument('Remote zip task source is invalid');
+      throw invalidArgument(`Remote ${source.kind} task source is invalid`);
     }
     validateRemoteTaskPlan(source.left, source.leftPartitionId, depth + 1);
     validateRemoteTaskPlan(source.right, source.rightPartitionId, depth + 1);

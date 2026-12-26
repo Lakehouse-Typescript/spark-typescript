@@ -23,7 +23,9 @@ test('remote plans validate selected partitions and compose registered tasks', a
   assert.throws(() => selectRemotePartition(source, 2), /outside/);
   const selected = selectRemotePartition(source, 1);
   assert.throws(() => selectRemotePartition(selected, 0), /different partition/);
-  for (const kind of ['shuffle', 'cogroup', 'cartesian', 'union', 'coalesce', 'zip', 'zipPartitions']) {
+  for (const kind of [
+    'shuffle', 'cogroup', 'cartesian', 'union', 'coalesce', 'zip', 'zipPartitions', 'intersection',
+  ]) {
     const item = { source: { kind, reducePartitionId: 1, outputPartitionId: 1 }, operations: [] };
     assert.equal(selectRemotePartition(item, 1), item);
     assert.throws(() => selectRemotePartition(item, 0), /different partition/);

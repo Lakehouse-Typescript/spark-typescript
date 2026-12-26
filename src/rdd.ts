@@ -37,6 +37,7 @@ import {
   zipRows,
 } from './rows.js';
 import { pipeCommandArguments, pipePartition } from './pipe.js';
+import { intersectDistinctRows } from './intersection.js';
 import { keyStructure, SparkKeyMap } from './key-map.js';
 import { compareValues, sortValues } from './ordering.js';
 import { numericPartitionStats, StatCounter } from './statistics.js';
@@ -803,16 +804,22 @@ export class RDD<T> {
   intersection(other: RDD<T>, numPartitions = Math.max(1, this.numPartitions)): RDD<T> {
     this.#assertSameContext(other);
     validatePartitionCount(numPartitions);
-    const pairValues = this.context.task((value: T) => [value, value] as const);
-    const rightValues = this.context.task((value: T) => [value, true] as const);
-    const hasRightValue = this.context.task(
-      (values: readonly [readonly T[], readonly boolean[]]) =>
-        values[0].length === 0 || values[1].length === 0 ? [] : [true],
+    // Combine duplicates before shuffling. Separate map stages preserve each
+    // parent's task partition IDs even when the two inputs have different sizes.
+    const left = this.distinct(numPartitions);
+    const right = other.distinct(numPartitions);
+    return this.derive(
+      'IntersectionRDD',
+      numPartitions,
+      [left, right],
+      (partitionId, evaluation) => new RowStream(deferredRows(() => intersectDistinctRows(
+        left.computePartition(partitionId, evaluation),
+        right.computePartition(partitionId, evaluation),
+        evaluation.signal,
+      ))),
+      undefined,
+      createRemotePairInputPlanProvider(left, right, 'intersection'),
     );
-    return this.mapToPair(pairValues)
-      .cogroup(other.mapToPair(rightValues), numPartitions)
-      .flatMapValues(hasRightValue)
-      .keys();
   }
 
   sample(
@@ -2172,7 +2179,7 @@ function createTakeSampleSelections(
 function createRemotePairInputPlanProvider(
   left: RDD<unknown>,
   right: RDD<unknown>,
-  kind: 'zip' | 'zipPartitions',
+  kind: 'zip' | 'zipPartitions' | 'intersection',
   mapper?: RemoteFunctionDescriptor,
 ): RemoteRDDPlanProvider | undefined {
   const context = left.context;
@@ -2195,9 +2202,9 @@ function createRemotePairInputPlanProvider(
       rightPartitionId: partitionId,
       outputPartitionId: partitionId,
     };
-    if (kind === 'zip') {
+    if (kind !== 'zipPartitions') {
       return {
-        source: { kind: 'zip', ...sourceFields },
+        source: { kind, ...sourceFields },
         operations: [],
       };
     }

@@ -370,7 +370,14 @@ Remote workers use their existing shuffle plan.
 
 `join()`, outer joins, `subtractByKey()`, and `cogroup()` shuffle both inputs
 and combine matching keys on reducer workers.
-`RDD.subtract()` and `intersection()` use keyed shuffles for worker-side set operations.
+`RDD.subtract()` keeps every left row that is absent from the right.
+
+`RDD.intersection()` returns each shared value once. Each input combines
+duplicates before the shuffle. Each reducer holds the distinct right keys
+for its partition in memory and filters the distinct left keys against them.
+Increase the partition count if that set is large. For remote intersections,
+upgrade workers before the driver so they recognize the intersection plan.
+
 `RDD.cartesian()` pairs selected input partitions on workers.
 `RDD.union()` selects parent partitions and `coalesce()` combines them on workers.
 `RDD.zip()` and task-wrapped `zipPartitions()` combine matching partitions on workers.

@@ -40,6 +40,8 @@ test('worker validates task plans and reports malformed requests', async (t) => 
     { kind: 'coalesce', parents: [leaf, leaf], parentPartitionIds: [0, 0], outputPartitionId: 0 },
     { kind: 'cartesian', left: leaf, right: leaf, leftPartitionId: -1,
       rightPartitionId: 0, outputPartitionId: 0 },
+    { kind: 'intersection', left: leaf, right: leaf, leftPartitionId: 0,
+      rightPartitionId: 1, outputPartitionId: 0 },
     { kind: 'zip', left: leaf, right: leaf, leftPartitionId: 1,
       rightPartitionId: 0, outputPartitionId: 0 },
     { kind: 'zipPartitions', left: leaf, right: leaf, leftPartitionId: 0,

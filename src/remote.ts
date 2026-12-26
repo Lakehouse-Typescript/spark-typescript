@@ -4,6 +4,7 @@ import { readWorkerFiles, type WorkerFileReader } from './file-input.js';
 import { invalidArgument, SparkError } from './errors.js';
 import { randomUUID } from 'node:crypto';
 import { deserialize, serialize } from 'node:v8';
+import { intersectDistinctRows } from './intersection.js';
 import { keyStructure, SparkKeyMap } from './key-map.js';
 import { compareValues as compareDefaultKeys, sortValues } from './ordering.js';
 import { sliceStart } from './context-config.js';
@@ -144,8 +145,7 @@ export interface RemoteCoalesceRDDSource {
   readonly outputPartitionId: number;
 }
 
-export interface RemoteZipRDDSource {
-  readonly kind: 'zip';
+interface PairedPartitions {
   readonly left: RemoteRDDPlan;
   readonly right: RemoteRDDPlan;
   readonly leftPartitionId: number;
@@ -153,13 +153,16 @@ export interface RemoteZipRDDSource {
   readonly outputPartitionId: number;
 }
 
-export interface RemoteZipPartitionsRDDSource {
+interface RemoteIntersectionRDDSource extends PairedPartitions {
+  readonly kind: 'intersection';
+}
+
+export interface RemoteZipRDDSource extends PairedPartitions {
+  readonly kind: 'zip';
+}
+
+export interface RemoteZipPartitionsRDDSource extends PairedPartitions {
   readonly kind: 'zipPartitions';
-  readonly left: RemoteRDDPlan;
-  readonly right: RemoteRDDPlan;
-  readonly leftPartitionId: number;
-  readonly rightPartitionId: number;
-  readonly outputPartitionId: number;
   readonly mapper: RemoteFunctionDescriptor;
 }
 
@@ -228,6 +231,7 @@ export type RemoteRDDSource =
   | RemoteUnionRDDSource
   | RemoteCoalesceRDDSource
   | RemoteCartesianRDDSource
+  | RemoteIntersectionRDDSource
   | RemoteZipRDDSource
   | RemoteZipPartitionsRDDSource;
 
@@ -518,9 +522,10 @@ export function selectRemotePartition(
     }
     return plan;
   }
-  if (plan.source.kind === 'zip' || plan.source.kind === 'zipPartitions') {
+  if (plan.source.kind === 'zip' || plan.source.kind === 'zipPartitions' ||
+      plan.source.kind === 'intersection') {
     if (plan.source.outputPartitionId !== partitionId) {
-      throw invalidArgument('Remote zip plan was built for a different partition');
+      throw invalidArgument(`Remote ${plan.source.kind} plan was built for a different partition`);
     }
     return plan;
   }
@@ -646,6 +651,12 @@ export async function executeRemotePlan(
     const width = rightValues.length;
     rows = generatedRows(leftValues.length * width, signal, (index) =>
       [leftValues[Math.floor(index / width)], rightValues[index % width]] as const);
+  } else if (plan.source.kind === 'intersection') {
+    rows = await intersectDistinctRows(
+      await executeParent(plan.source.left, plan.source.leftPartitionId),
+      await executeParent(plan.source.right, plan.source.rightPartitionId),
+      signal,
+    );
   } else if (plan.source.kind === 'zip') {
     const [leftValues, rightValues] = await collectParents(plan.source);
     if (leftValues.length !== rightValues.length) {
@@ -1019,6 +1030,7 @@ export function getRemoteBroadcastCaptures(
     } else if (current.source.kind === 'coalesce') {
       for (const parent of current.source.parents) visitPlan(parent);
     } else if (current.source.kind === 'cartesian' ||
+      current.source.kind === 'intersection' ||
       current.source.kind === 'zip' ||
       current.source.kind === 'zipPartitions') {
       if (current.source.kind === 'zipPartitions') {
