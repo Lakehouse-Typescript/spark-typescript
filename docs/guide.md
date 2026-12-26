@@ -368,9 +368,19 @@ Remote workers use their existing shuffle plan.
 
 ### Other keyed operations
 
-`join()`, outer joins, `subtractByKey()`, and `cogroup()` shuffle both inputs
-and combine matching keys on reducer workers.
-`RDD.subtract()` keeps every left row that is absent from the right.
+`join()`, outer joins, and `cogroup()` shuffle both inputs and combine
+matching keys on reducer workers.
+
+`RDD.subtract()` removes left rows that appear on the right.
+`PairRDD.subtractByKey()` compares only the keys and reuses any input
+with the requested hash partitioning. Both keep duplicates and preserve
+the order of surviving left rows within each output partition. Rows with
+the same key can now be interleaved with other keys.
+
+Subtraction combines duplicate right keys before shuffling them. Each
+reducer keeps its set of right keys in memory and streams the left rows
+through it. Increase the partition count if that set is large. Upgrade
+remote workers before the driver so they recognize the subtraction plan.
 
 `RDD.intersection()` returns each shared value once. Each input combines
 duplicates before the shuffle. Each reducer holds the distinct right keys

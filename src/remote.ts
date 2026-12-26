@@ -4,7 +4,7 @@ import { readWorkerFiles, type WorkerFileReader } from './file-input.js';
 import { invalidArgument, SparkError } from './errors.js';
 import { randomUUID } from 'node:crypto';
 import { deserialize, serialize } from 'node:v8';
-import { intersectDistinctRows } from './intersection.js';
+import { collectKeySet } from './key-membership.js';
 import { keyStructure, SparkKeyMap } from './key-map.js';
 import { compareValues as compareDefaultKeys, sortValues } from './ordering.js';
 import { sliceStart } from './context-config.js';
@@ -157,6 +157,10 @@ interface RemoteIntersectionRDDSource extends PairedPartitions {
   readonly kind: 'intersection';
 }
 
+interface RemoteSubtractByKeyRDDSource extends PairedPartitions {
+  readonly kind: 'subtractByKey';
+}
+
 export interface RemoteZipRDDSource extends PairedPartitions {
   readonly kind: 'zip';
 }
@@ -232,6 +236,7 @@ export type RemoteRDDSource =
   | RemoteCoalesceRDDSource
   | RemoteCartesianRDDSource
   | RemoteIntersectionRDDSource
+  | RemoteSubtractByKeyRDDSource
   | RemoteZipRDDSource
   | RemoteZipPartitionsRDDSource;
 
@@ -523,7 +528,7 @@ export function selectRemotePartition(
     return plan;
   }
   if (plan.source.kind === 'zip' || plan.source.kind === 'zipPartitions' ||
-      plan.source.kind === 'intersection') {
+      plan.source.kind === 'intersection' || plan.source.kind === 'subtractByKey') {
     if (plan.source.outputPartitionId !== partitionId) {
       throw invalidArgument(`Remote ${plan.source.kind} plan was built for a different partition`);
     }
@@ -651,12 +656,14 @@ export async function executeRemotePlan(
     const width = rightValues.length;
     rows = generatedRows(leftValues.length * width, signal, (index) =>
       [leftValues[Math.floor(index / width)], rightValues[index % width]] as const);
-  } else if (plan.source.kind === 'intersection') {
-    rows = await intersectDistinctRows(
-      await executeParent(plan.source.left, plan.source.leftPartitionId),
-      await executeParent(plan.source.right, plan.source.rightPartitionId),
-      signal,
+  } else if (plan.source.kind === 'intersection' || plan.source.kind === 'subtractByKey') {
+    const keys = await collectKeySet(
+      await executeParent(plan.source.right, plan.source.rightPartitionId), signal,
     );
+    const left = rowsOf(await executeParent(plan.source.left, plan.source.leftPartitionId));
+    rows = plan.source.kind === 'intersection'
+      ? filterRows(left, key => keys.has(key), signal)
+      : filterRows(left, row => !keys.has(remotePair(row, 'subtractByKey')[0]), signal);
   } else if (plan.source.kind === 'zip') {
     const [leftValues, rightValues] = await collectParents(plan.source);
     if (leftValues.length !== rightValues.length) {
@@ -1030,7 +1037,7 @@ export function getRemoteBroadcastCaptures(
     } else if (current.source.kind === 'coalesce') {
       for (const parent of current.source.parents) visitPlan(parent);
     } else if (current.source.kind === 'cartesian' ||
-      current.source.kind === 'intersection' ||
+      current.source.kind === 'intersection' || current.source.kind === 'subtractByKey' ||
       current.source.kind === 'zip' ||
       current.source.kind === 'zipPartitions') {
       if (current.source.kind === 'zipPartitions') {

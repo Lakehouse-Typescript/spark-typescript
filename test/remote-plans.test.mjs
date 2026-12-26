@@ -24,7 +24,8 @@ test('remote plans validate selected partitions and compose registered tasks', a
   const selected = selectRemotePartition(source, 1);
   assert.throws(() => selectRemotePartition(selected, 0), /different partition/);
   for (const kind of [
-    'shuffle', 'cogroup', 'cartesian', 'union', 'coalesce', 'zip', 'zipPartitions', 'intersection',
+    'shuffle', 'cogroup', 'cartesian', 'union', 'coalesce', 'zip', 'zipPartitions',
+    'intersection', 'subtractByKey',
   ]) {
     const item = { source: { kind, reducePartitionId: 1, outputPartitionId: 1 }, operations: [] };
     assert.equal(selectRemotePartition(item, 1), item);
@@ -46,6 +47,9 @@ test('remote plan execution reports invalid input and unavailable shuffles', asy
   const cogroup = { source: { kind: 'cogroup', left: {}, right: {} }, operations: [] };
   await assert.rejects(run(cogroup), /cogroup shuffle is unavailable/);
   await assert.rejects(run(cogroup, undefined, async () => [42]), /key-value pairs/);
+  const subtract = { source: { kind: 'subtractByKey', left: plan([42]), right: plan([]),
+    leftPartitionId: 0, rightPartitionId: 0, outputPartitionId: 0 }, operations: [] };
+  await assert.rejects(run(subtract), /key-value pairs/);
   const left = { side: 'left' };
   const right = { side: 'right' };
   const groups = { source: { kind: 'cogroup', left, right }, operations: [] };

@@ -37,7 +37,7 @@ import {
   zipRows,
 } from './rows.js';
 import { pipeCommandArguments, pipePartition } from './pipe.js';
-import { intersectDistinctRows } from './intersection.js';
+import { collectKeySet } from './key-membership.js';
 import { keyStructure, SparkKeyMap } from './key-map.js';
 import { compareValues, sortValues } from './ordering.js';
 import { numericPartitionStats, StatCounter } from './statistics.js';
@@ -794,11 +794,9 @@ export class RDD<T> {
   subtract(other: RDD<T>, numPartitions = Math.max(1, this.numPartitions)): RDD<T> {
     this.#assertSameContext(other);
     validatePartitionCount(numPartitions);
-    const leftPairs = this.context.task((value: T) => [value, value] as const);
-    const rightPairs = this.context.task((value: T) => [value, true] as const);
-    return this.mapToPair(leftPairs)
-      .subtractByKey(other.mapToPair(rightPairs), numPartitions)
-      .values();
+    // Shuffle each left row once, even when the row is a wide string.
+    const asKey = this.context.task((value: T) => [value, true] as const);
+    return this.mapToPair(asKey)._subtractKeys(other.distinct(numPartitions)).keys();
   }
 
   intersection(other: RDD<T>, numPartitions = Math.max(1, this.numPartitions)): RDD<T> {
@@ -812,11 +810,11 @@ export class RDD<T> {
       'IntersectionRDD',
       numPartitions,
       [left, right],
-      (partitionId, evaluation) => new RowStream(deferredRows(() => intersectDistinctRows(
-        left.computePartition(partitionId, evaluation),
-        right.computePartition(partitionId, evaluation),
-        evaluation.signal,
-      ))),
+      (partitionId, evaluation) => new RowStream(deferredRows(async () => {
+        const { signal } = evaluation;
+        const keys = await collectKeySet(right.computePartition(partitionId, evaluation), signal);
+        return filterRows(left._rows(partitionId, evaluation), key => keys.has(key), signal);
+      })),
       undefined,
       createRemotePairInputPlanProvider(left, right, 'intersection'),
     );
@@ -2176,10 +2174,11 @@ function createTakeSampleSelections(
   return selections;
 }
 
-function createRemotePairInputPlanProvider(
+/** @internal */
+export function createRemotePairInputPlanProvider(
   left: RDD<unknown>,
   right: RDD<unknown>,
-  kind: 'zip' | 'zipPartitions' | 'intersection',
+  kind: 'zip' | 'zipPartitions' | 'intersection' | 'subtractByKey',
   mapper?: RemoteFunctionDescriptor,
 ): RemoteRDDPlanProvider | undefined {
   const context = left.context;

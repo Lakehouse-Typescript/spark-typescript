@@ -49,7 +49,8 @@ import {
   type ShuffleBlockAddress,
   type ShuffleBlockSlice,
 } from './shuffle-store.js';
-import { RDD, type RDDOptions } from './rdd.js';
+import { createRemotePairInputPlanProvider, RDD, type RDDOptions } from './rdd.js';
+import { collectKeySet } from './key-membership.js';
 import { parseMemoryLimitBytes } from './memory.js';
 import { copiedRows, copyLocalAccumulator, copyShuffleValue } from './shuffle-value.js';
 import type { BoundedDouble, PartialResult } from './partial-result.js';
@@ -995,10 +996,37 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
     other: PairRDD<K, W>,
     numPartitions = Math.max(1, this.numPartitions),
   ): PairRDD<K, V> {
-    const expand = (group: readonly [readonly V[], readonly W[]]) =>
-      group[1].length === 0 ? group[0] : [];
-    return this.cogroup(other, numPartitions)
-      .flatMapValues(taskIfRemote(this.context, expand));
+    if (other.context !== this.context) {
+      throw invalidArgument('Pair RDDs in subtractByKey must use the same SparkContext');
+    }
+    validatePartitionCount(numPartitions);
+    const keys = other.keys();
+    // A matching hash partition already contains all copies of each key.
+    return this._subtractKeys(usesDefaultHash(other.partitioner) && other.numPartitions === numPartitions
+      ? keys
+      : keys.distinct(numPartitions));
+  }
+
+  /** @internal The right keys must be partitioned by the default hash. */
+  _subtractKeys(right: RDD<K>): PairRDD<K, V> {
+    const { numPartitions } = right;
+    const left = this.partitionBy(numPartitions);
+    const remotePlan = createRemotePairInputPlanProvider(left, right, 'subtractByKey');
+    return this.context._createPairRDD(INTERNAL_FACTORY_TOKEN, {
+      name: 'SubtractedRDD',
+      numPartitions,
+      partitioner: new HashPartitioner<K>(numPartitions),
+      dependencies: [
+        { rdd: left, kind: 'narrow' },
+        { rdd: right, kind: 'narrow' },
+      ],
+      computePartition: (partitionId, evaluation) => new RowStream(deferredRows(async () => {
+        const { signal } = evaluation;
+        const keys = await collectKeySet(right.computePartition(partitionId, evaluation), signal);
+        return filterRows(left._rows(partitionId, evaluation), ([key]) => !keys.has(key), signal);
+      })),
+      ...(remotePlan === undefined ? {} : { remotePlan }),
+    });
   }
 
   sortByKey(

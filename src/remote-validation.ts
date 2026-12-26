@@ -236,7 +236,7 @@ function validateRemoteTaskPlan(
     validateRemoteTaskPlan(source.left, source.leftPartitionId, depth + 1);
     validateRemoteTaskPlan(source.right, source.rightPartitionId, depth + 1);
   } else if (source.kind === 'zip' || source.kind === 'zipPartitions' ||
-      source.kind === 'intersection') {
+      source.kind === 'intersection' || source.kind === 'subtractByKey') {
     if (typeof source.leftPartitionId !== 'number' ||
       !Number.isSafeInteger(source.leftPartitionId) ||
       source.leftPartitionId !== partitionId ||
