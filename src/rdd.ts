@@ -34,6 +34,7 @@ import {
   type PartitionVisitor,
   type RowIterator,
   type SyncOrAsyncIterable,
+  zipRows,
 } from './rows.js';
 import { pipeCommandArguments, pipePartition } from './pipe.js';
 import { keyStructure, SparkKeyMap } from './key-map.js';
@@ -557,36 +558,12 @@ export class RDD<T> {
       'ZippedPartitionsRDD',
       this.numPartitions,
       [this, other],
-      async function* (partitionId, evaluation) {
-        const leftIterator = left.computePartition(partitionId, evaluation)[
-          Symbol.asyncIterator
-        ]();
-        const rightIterator = right.computePartition(partitionId, evaluation)[
-          Symbol.asyncIterator
-        ]();
-        try {
-          for (;;) {
-            evaluation.signal.throwIfAborted();
-            const leftValue = await leftIterator.next();
-            const rightValue = await rightIterator.next();
-            evaluation.signal.throwIfAborted();
-            if (leftValue.done || rightValue.done) {
-              if (leftValue.done !== rightValue.done) {
-                throw invalidArgument(
-                  `zip() partition ${partitionId} has unequal row counts`,
-                );
-              }
-              return;
-            }
-            yield [leftValue.value, rightValue.value] as const;
-          }
-        } finally {
-          await Promise.allSettled([
-            leftIterator.return?.(),
-            rightIterator.return?.(),
-          ]);
-        }
-      },
+      (partitionId, evaluation) => new RowStream(deferredRows(() => zipRows(
+        left._rows(partitionId, evaluation),
+        right._rows(partitionId, evaluation),
+        evaluation.signal,
+        partitionId,
+      ))),
       undefined,
       remotePlan,
     );

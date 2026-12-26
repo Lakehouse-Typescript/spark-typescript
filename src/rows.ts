@@ -1,4 +1,5 @@
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
+import { invalidArgument } from './errors.js';
 
 export type MaybePromise<T> = T | Promise<T>;
 
@@ -367,6 +368,42 @@ export function concatenatedRows<T>(
     }
   };
   return { next, return: () => current?.return?.() };
+}
+
+/** Pull left before right so both inputs can share one task slot. */
+export function zipRows<T, U>(
+  left: RowIterator<T>,
+  right: RowIterator<U>,
+  signal: AbortSignal,
+  partitionId: number,
+): RowIterator<readonly [T, U]> {
+  type Pair = RowStep<readonly [T, U]>;
+  const pair = (a: RowStep<T>, b: RowStep<U>): Pair => {
+    signal.throwIfAborted();
+    if (a.done || b.done) {
+      if (a.done !== b.done) {
+        throw invalidArgument(`zip() partition ${partitionId} has unequal row counts`);
+      }
+      return finishedStep;
+    }
+    return { done: false, value: [a.value, b.value] };
+  };
+  const readRight = (a: RowStep<T>): MaybePromise<Pair> => {
+    signal.throwIfAborted();
+    const b = right.next();
+    return isPromiseLike(b) ? b.then((step) => pair(a, step)) : pair(a, b);
+  };
+  return {
+    next() {
+      signal.throwIfAborted();
+      const a = left.next();
+      return isPromiseLike(a) ? a.then(readRight) : readRight(a);
+    },
+    async return() {
+      // A failure closing either input must not mask the task error or skip the other.
+      await Promise.all([closeAfterFailure(left), closeAfterFailure(right)]);
+    },
+  };
 }
 
 export function mapRows<T, U>(

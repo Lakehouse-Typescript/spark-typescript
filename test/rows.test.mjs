@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { SparkConf, SparkContext } from '../dist/index.js';
 import {
   arrayRows, concatenatedRows, deferredRows, drainRows, emptyRows, filterRows, flatMapRows,
-  mapRows, rowsOf, RowStream,
+  mapRows, rowsOf, RowStream, zipRows,
 } from '../dist/rows.js';
 
 const { signal } = new AbortController();
@@ -55,6 +55,53 @@ test('row operators agree for direct and asynchronous steps', async () => {
   assert.deepEqual(await collect(filterRows(mapRows(arrayRows(values), (value) =>
     value % 3 === 0 ? Promise.resolve(value) : value), (value) =>
     value % 2 === 0 ? Promise.resolve(value > 2) : value > 2, signal)), [3, 4, 5, 6]);
+});
+
+test('zip only waits for asynchronous rows and reads the left input first', async () => {
+  const order = [];
+  const left = mapRows(arrayRows([1, 2, 3]), (value) => {
+    const read = () => { order.push(value); return value; };
+    return value === 2 ? Promise.resolve().then(read) : read();
+  });
+  const right = mapRows(arrayRows(['a', 'b', 'c']), (value) => {
+    order.push(value);
+    return value === 'c' ? Promise.resolve(value) : value;
+  });
+  const rows = zipRows(left, right, signal, 0);
+  assert.deepEqual(rows.next(), { done: false, value: [1, 'a'] });
+  assert.deepEqual(order, [1, 'a']);
+  assert.deepEqual(await collect(rows), [[2, 'b'], [3, 'c']]);
+  assert.deepEqual(order, [1, 'a', 2, 'b', 3, 'c']);
+});
+
+test('zip closes both inputs on early return and preserves partition errors', async () => {
+  const [a, left] = source([1, 2], { returnError: new Error('cleanup') });
+  const [b, right] = source([3, 4], { wait: true });
+  const stream = new RowStream(zipRows(left, right, signal, 0));
+  assert.deepEqual(await stream.next(), { done: false, value: [1, 3] });
+  await stream.return();
+  assert.deepEqual(a, { read: 1, closed: 1 });
+  assert.deepEqual(b, { read: 1, closed: 1 });
+
+  for (const longerLeft of [false, true]) {
+    const [state, longer] = source([1], { wait: true, returnError: new Error('cleanup') });
+    const inputs = longerLeft ? [longer, emptyRows()] : [emptyRows(), longer];
+    await assert.rejects(collect(zipRows(...inputs, signal, 5)), {
+      code: 'INVALID_ARGUMENT', message: 'zip() partition 5 has unequal row counts',
+    });
+    assert.equal(state.closed, 1);
+  }
+});
+
+test('zip stops before reading the right input if cancelled during a left read', async () => {
+  const controller = new AbortController();
+  const [a, left] = source([1], { wait: true });
+  const [b, right] = source([2]);
+  const pending = new RowStream(zipRows(left, right, controller.signal, 0)).next();
+  controller.abort(new Error('cancel zip'));
+  await assert.rejects(pending, /cancel zip/);
+  assert.deepEqual(a, { read: 1, closed: 1 });
+  assert.deepEqual(b, { read: 0, closed: 1 });
 });
 
 test('sources accept iterables, promises as rows and nothing else', async () => {
