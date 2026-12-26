@@ -278,6 +278,13 @@ The Delta adapter applies supported predicates and Spark SQL evaluates
 the final filter. `batchSize` sets the source batch size independently
 of the page size requested by `toColumnBatches()`.
 
+When you register a live Delta DataFrame with `registerDataFrameAsTable`,
+each scan reads the latest snapshot and matches columns by name. Dropping
+an unrelated column does not change the values returned by a query. A
+query that requests a missing or incompatible column fails. To expose
+the new schema, register the frame again with `{ replace: true }` before
+creating a new query.
+
 To distribute reads, register the same table on each worker with
 `deltaTables: { orders: '/mnt/orders' }` in `SparkWorkerServer.start`.
 Use a Delta build with `selectFiles` on workers.

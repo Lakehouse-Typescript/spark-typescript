@@ -22,11 +22,37 @@ function portable(where: Predicate): DeltaFilter | undefined {
   return where;
 }
 
+// Parquet checkpoints can expose the same log integers as bigints and return
+// object fields in a different order. Preserve array order and large integers.
+function snapshotValue(_key: string, value: unknown): unknown {
+  if (typeof value === 'bigint') {
+    const number = Number(value);
+    return Number.isSafeInteger(number) ? number : value.toString();
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+}
+
 function digest(table: Table, files: ReturnType<Table['files']>) {
   const hash = createHash('sha256');
-  const encode = (_: string, value: unknown) => typeof value === 'bigint' ? String(value) : value;
-  hash.update(JSON.stringify([table.version, table.protocol, table.metadata], encode));
-  for (const file of files) hash.update(JSON.stringify(file, encode));
+  const metadata = table.metadata;
+  hash.update(JSON.stringify([table.version, table.protocol, metadata], snapshotValue));
+  // Parsed statistics and partitions are checkpoint-only copies. Compare the
+  // original partition values and any JSON statistics retained by this policy.
+  const structured = metadata.configuration['delta.checkpoint.writeStatsAsStruct']?.toLowerCase() === 'true';
+  const omitStats = metadata.configuration['delta.checkpoint.writeStatsAsJson']?.toLowerCase() === 'false';
+  for (const file of files) {
+    // Checkpoints materialize an absent deletion vector offset as null.
+    // Keep null partition values and explicit offsets (including zero) intact.
+    const vector = file.deletionVector;
+    const entry = {
+      ...file,
+      ...(structured && {partitionValues_parsed: undefined, stats_parsed: undefined}),
+      ...(omitStats && {stats: undefined}),
+      ...(vector?.offset === null && {deletionVector: {...vector, offset: undefined}}),
+    };
+    hash.update(JSON.stringify(entry, snapshotValue));
+  }
   return hash.digest('hex');
 }
 

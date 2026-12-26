@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { KafkaReadOptions } from './kafka-source.js';
 export type { KafkaReadOptions } from './kafka-source.js';
 export type { KafkaReadClient } from './kafka-partition.js';
@@ -20,6 +21,7 @@ import {
 import type {
   Column,
   ColumnBatch,
+  IcebergColumn,
   IcebergScanTable,
   IcebergMutationTable,
   IcebergSourceOptions,
@@ -509,6 +511,24 @@ export class SparkSessionBuilder {
 
 type FrameSession = SqlSession | ((signal?: AbortSignal) => Promise<SqlSession>);
 
+// A live source can change between registration and execution. Resolve only the
+// requested fields against the schema of the stream that supplies the batches.
+function frameProjection(current: readonly IcebergColumn[], requested: readonly IcebergColumn[]): number[] {
+  const positions = new Map(current.map((column, index) => [identifierKey(column.name), index]));
+  if (positions.size !== current.length) throw invalidArgument('DataFrame column names must be unique');
+  return requested.map(column => {
+    const position = positions.get(identifierKey(column.name));
+    if (position === undefined) throw invalidArgument(`Unknown DataFrame column ${column.name}`);
+    const actual = current[position]!;
+    if (actual.type !== column.type || actual.icebergType !== column.icebergType ||
+        (column.nullable === false && actual.nullable !== false) ||
+        !isDeepStrictEqual(actual.icebergFieldType, column.icebergFieldType)) {
+      throw invalidArgument(`Incompatible DataFrame column ${column.name}. Register the DataFrame again`);
+    }
+    return position;
+  });
+}
+
 /** A lazily planned SQL query over the Spark SQL session. */
 export class DataFrame {
   readonly session: SparkSession;
@@ -669,24 +689,18 @@ export class DataFrame {
   }
 
   /** @internal */
-  asTableProvider(columns: readonly Column[]): TableProvider {
+  asTableProvider(columns: readonly IcebergColumn[]): TableProvider {
     const dataFrame = this;
-    const positions = new Map(
-      columns.map((column, index) => [identifierKey(column.name), index]),
-    );
+    const registered = new Map(columns.map(column => [identifierKey(column.name), column]));
     return {
       columns,
       async *scan(request) {
-        const projection = request.columns.map((column) => {
-          const position = positions.get(identifierKey(column.name));
-          if (position === undefined) {
-            throw invalidArgument(`Unknown DataFrame column ${column.name}`);
-          }
-          return position;
+        const requested = request.columns.map(({ name }) => {
+          const column = registered.get(identifierKey(name));
+          if (!column) throw invalidArgument(`Unknown DataFrame column ${name}`);
+          return column;
         });
-        for await (const batch of dataFrame.toColumnBatches({ signal: request.signal })) {
-          yield projectColumns(batch, projection);
-        }
+        yield* dataFrame.#readBatches({ signal: request.signal }, requested);
       },
     };
   }
@@ -717,24 +731,41 @@ export class DataFrame {
   }
 
   /** Borrow each batch until the next read, or request an owned copy. */
-  async *toColumnBatches(
+  toColumnBatches(
     options: ResultBatchOptions & { signal?: AbortSignal | undefined } = {},
+  ): AsyncGenerator<ColumnBatch, void, unknown> {
+    return this.#readBatches(options);
+  }
+
+  async *#readBatches(
+    options: ResultBatchOptions & { signal?: AbortSignal | undefined },
+    requested?: readonly IcebergColumn[],
   ): AsyncGenerator<ColumnBatch, void, unknown> {
     const queryOptions = this.#readOptions(options.signal);
     const sql: SqlSession & {
       streamBatches?(query: string, options: QueryExecutionOptions & ResultBatchOptions):
-        Promise<{ batches: AsyncIterable<ColumnBatch> }>;
+        Promise<{ columns: readonly IcebergColumn[]; batches: AsyncIterable<ColumnBatch> }>;
     } = await this.#resolveSession(queryOptions.signal);
     const { batchSize, copy } = options;
-    if (sql.streamBatches) {
-      const stream = await sql.streamBatches(this.#query, { ...queryOptions, batchSize, copy });
-      yield* stream.batches;
-      return;
+    const stream = sql.streamBatches
+      ? await sql.streamBatches(this.#query, { ...queryOptions, batchSize, copy })
+      : await sql.stream(this.#query, queryOptions);
+    let projection: number[] | undefined;
+    try {
+      if (requested) projection = frameProjection(stream.columns, requested);
+    } catch (error) {
+      if ('batches' in stream) await stream.batches[Symbol.asyncIterator]().return?.();
+      else await closeRows(stream);
+      throw error;
     }
-    const stream = await sql.stream(this.#query, queryOptions);
-    yield* streamResultBatches<SqlValue>({
+    const batches = 'batches' in stream ? stream.batches : streamResultBatches<SqlValue>({
       width: stream.columns.length, rows: () => stream.rows,
     }, options, queryOptions.signal);
+    if (!projection) {
+      yield* batches;
+      return;
+    }
+    for await (const batch of batches) yield projectColumns(batch, projection);
   }
 
   #resolveSession(signal?: AbortSignal) {

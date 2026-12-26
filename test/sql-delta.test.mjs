@@ -37,6 +37,36 @@ test('Delta loads lazily and keeps historical rows after appends and deletes', a
   assert.deepEqual(await spark.sql('SELECT COUNT(*) FROM original').collect(), [[2n]]);
 });
 
+test('registered Delta frames read live columns by name after a drop', async t => {
+  const {spark, path} = await fixture(t);
+  const initial = await createTable(path, s.struct({
+    id: s.integer(), legacy: s.integer(), net: s.integer(), tax: s.integer(),
+  }), {columnMapping: 'name', rows: [{id: 1, legacy: 40, net: 100, tax: 12}]});
+  await spark.registerDataFrameAsTable(spark.read.delta(path), 'orders');
+  await spark.registerDataFrameAsTable(spark.read.delta(path, {versionAsOf: initial.version}), 'pinned');
+  const total = spark.sql('SELECT SUM(net) FROM orders');
+  assert.deepEqual(await total.collect(), [[100n]]);
+
+  const changed = await initial.dropColumn('legacy');
+  assert.deepEqual(await total.collect(), [[100n]]);
+  await changed.append([{id: 2, net: 50, tax: 6}]);
+  assert.deepEqual(await total.collect(), [[150n]]);
+  assert.deepEqual(await spark.sql('SELECT tax, net FROM orders ORDER BY id').collect(), [[12, 100], [6, 50]]);
+  assert.deepEqual(await spark.sql('SELECT COUNT(*) FROM orders').collect(), [[2n]]);
+  assert.deepEqual(await spark.sql('SELECT legacy, net FROM pinned').collect(), [[40, 100]]);
+  await assert.rejects(spark.sql('SELECT legacy FROM orders').collect(), /Unknown DataFrame column legacy/);
+});
+
+test('registered Delta frames reject incompatible columns even without rows', async t => {
+  const {spark, path} = await fixture(t);
+  const initial = await createTable(path, s.struct({
+    amount: s.decimal(12, 2), replacement: s.decimal(12, 3),
+  }), {columnMapping: 'name'});
+  await spark.registerDataFrameAsTable(spark.read.delta(path), 'orders');
+  await (await initial.dropColumn('amount')).renameColumn('replacement', 'amount');
+  await assert.rejects(spark.sql('SELECT amount FROM orders').collect(), /Incompatible DataFrame column amount/);
+});
+
 test('Delta batches preserve large integers, decimals and nulls', async t => {
   const { spark, path } = await fixture(t);
   const table = await createTable(path, s.struct({id: s.long(), amount: s.decimal(22, 2).nullable()}));
@@ -123,3 +153,34 @@ test('Delta workers pin snapshots, preserve deletion vectors and reject divergen
   await assert.rejects(spark.read.delta(path, {workerTable: 'divergent'}).collect(), /differ from driver snapshot/);
   await assert.rejects(spark.read.delta(path, {workerTable: 'missing'}).collect(), /Unknown worker Delta table/);
 });
+
+for (const [format, stats, properties] of [
+  ['classic', 'JSON'],
+  ['v2', 'JSON'],
+  ['classic', 'JSON and structured', {'delta.checkpoint.writeStatsAsStruct': 'true'}],
+  ['v2', 'structured only', {'delta.checkpoint.writeStatsAsStruct': 'true', 'delta.checkpoint.writeStatsAsJson': 'false'}],
+]) {
+  test(`Delta workers accept a ${format} checkpoint with ${stats} statistics`, async t => {
+    const {SparkConf, SparkContext, SparkWorkerServer} = await import('spark-typescript');
+    const {randomUUID} = await import('node:crypto');
+    const {path} = await fixture(t);
+    const initial = await createTable(path, s.struct({id: s.integer(), region: s.string()}), {
+      deletionVectors: true, partitionBy: ['region'], checkpointPolicy: format,
+      rows: [{id: 1, region: 'EU'}, {id: 2, region: 'EU'}, {id: 3, region: 'US'}],
+    });
+    const deleted = await initial.delete({where: 'id = 1'});
+    const latest = properties ? await deleted.setProperties(properties) : deleted;
+    const replica = path + '-worker';
+    await cp(path, replica, {recursive: true});
+    const authToken = randomUUID();
+    const worker = await SparkWorkerServer.start({authToken, deltaTables: {orders: replica}});
+    const spark = new SparkSession(new SparkContext(new SparkConf().setMaster('remote')
+      .setExecutors([worker.url], authToken)));
+    t.after(async () => { await spark.stop(); await worker.close(); });
+
+    const frame = spark.read.delta(path, {workerTable: 'orders'}).orderBy('id');
+    assert.deepEqual(await frame.collect(), [[2, 'EU'], [3, 'US']]);
+    await latest.checkpoint(format === 'v2' ? {format, sidecarMaxRows: 1} : {format});
+    assert.deepEqual(await frame.collect(), [[2, 'EU'], [3, 'US']]);
+  });
+}
