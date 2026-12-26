@@ -1,4 +1,5 @@
 import { invalidArgument } from './errors.js';
+import type { PartitionVisitor } from './rows.js';
 
 /** The serializable state of a numeric partition. */
 export interface NumericStats {
@@ -14,14 +15,16 @@ export interface NumericStats {
  * Produces one summary per partition using the online variance algorithm.
  * The function is self-contained so it can also run on a worker.
  */
-export async function* numericPartitionStats(values: AsyncIterable<number>): AsyncGenerator<NumericStats> {
+export async function numericPartitionStats(
+  visit: PartitionVisitor<number>,
+): Promise<NumericStats> {
   let count = 0n;
   let sum = 0;
   let mean = 0;
   let squaredDeviations = 0;
   let min = Infinity;
   let max = -Infinity;
-  for await (const value of values) {
+  await visit((value) => {
     if (typeof value !== 'number') throw new TypeError('Numeric actions require number values');
     count += 1n;
     sum += value;
@@ -35,8 +38,8 @@ export async function* numericPartitionStats(values: AsyncIterable<number>): Asy
       mean = Number.isFinite(delta) ? mean + delta / Number(count) : sum / Number(count);
       squaredDeviations += delta * (value - mean);
     }
-  }
-  yield { count, sum, mean, squaredDeviations, min, max };
+  });
+  return { count, sum, mean, squaredDeviations, min, max };
 }
 
 /** Count, sum, extrema, mean and variance of numeric values. */

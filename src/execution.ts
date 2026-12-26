@@ -6,6 +6,7 @@ import type { RDD } from './rdd.js';
 import {
   closeWithoutWaiting,
   deferredRows,
+  drainRows,
   isPromiseLike,
   rowsOf,
   RowStream,
@@ -334,6 +335,11 @@ export class TaskContext {
   /** @internal */
   static run<T>(taskContext: TaskContext, callback: () => T): T {
     return taskContextStorage.run(taskContext, callback);
+  }
+
+  /** @internal Allows serialized partition actions to use the worker's row iterator. */
+  _drainRows<T>(values: AsyncIterable<T>, visit: (value: T) => void): Promise<void> {
+    return drainRows(values, this.signal, visit);
   }
 
   isInterrupted(): boolean {

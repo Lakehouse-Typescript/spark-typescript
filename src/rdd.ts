@@ -31,6 +31,7 @@ import {
   rowsOf,
   RowStream,
   type MaybePromise,
+  type PartitionVisitor,
   type RowIterator,
   type SyncOrAsyncIterable,
 } from './rows.js';
@@ -703,14 +704,7 @@ export class RDD<T> {
   zipWithIndex(): RDD<readonly [T, bigint]> {
     const parent = this;
     const offsetsKey = Symbol('zipWithIndex-offsets');
-    const countPartition = this.context.task(async function* (values: AsyncIterable<T>) {
-      let count = 0n;
-      for await (const _value of values) count += 1n;
-      yield count;
-    });
-    const remoteCounts = this.context.isRemote
-      ? parent.mapPartitions(countPartition)
-      : undefined;
+    const remoteCounts = this.context.isRemote ? this.#partitionCounts() : undefined;
     const remotePlan: RemoteRDDPlanProvider | undefined = remoteCounts === undefined
       ? undefined
       : async (partitionId, evaluation) => {
@@ -963,14 +957,7 @@ export class RDD<T> {
     seed: number,
     options: { readonly signal?: AbortSignal },
   ): Promise<T[]> {
-    const countPartition = this.context.task(async function* (
-      values: AsyncIterable<T>,
-    ) {
-      let count = 0n;
-      for await (const _value of values) count += 1n;
-      yield count;
-    });
-    const partitionCounts = await this.mapPartitions(countPartition).collect(options);
+    const partitionCounts = await this.#partitionCounts().collect(options);
     const selectionsByPartition = createTakeSampleSelections(
       partitionCounts,
       withReplacement,
@@ -1168,15 +1155,7 @@ export class RDD<T> {
 
   async count(options: { readonly signal?: AbortSignal } = {}): Promise<bigint> {
     if (this.context.isRemote) {
-      const countPartition = this.context.task(async (values: AsyncIterable<T>) => {
-        let count = 0n;
-        for await (const _value of values) {
-          TaskContext.get().signal.throwIfAborted();
-          count += 1n;
-        }
-        return [count];
-      });
-      const counts = await this.mapPartitions(countPartition).collect(options);
+      const counts = await this.#partitionCounts().collect(options);
       return counts.reduce((total, count) => total + count, 0n);
     }
     const knownSize = this.#knownPartitionSize;
@@ -1196,6 +1175,33 @@ export class RDD<T> {
     return counts.reduce((total, count) => total + count, 0n);
   }
 
+  /** Run the same summary on local rows and on the worker that owns a partition. */
+  #summarizePartitions<U>(
+    summarize: (visit: PartitionVisitor<T>) => Promise<U>,
+    captures: Readonly<Record<string, unknown>> = {},
+  ): RDD<U> {
+    const descriptor = this.context.isRemote
+      ? getRemoteTaskDescriptor(this.context.task(summarize, captures))
+      : undefined;
+    return this.mapPartitions(this.context.task(async (values: AsyncIterable<T>) => {
+      const task = TaskContext.get();
+      const result = await summarize(async (add) => {
+        if (task._drainRows) return task._drainRows(values, add);
+        // Older workers only expose the async iterator.
+        for await (const value of values) add(value);
+      });
+      return [result];
+    }, descriptor ? { summarize: remoteFunctionCapture(descriptor) } : {}));
+  }
+
+  #partitionCounts(): RDD<bigint> {
+    return this.#summarizePartitions(async (visit) => {
+      let count = 0n;
+      await visit(() => { count += 1n; });
+      return count;
+    });
+  }
+
   /** Returns an estimate after the timeout and an exact result when the job finishes. */
   countApprox(
     timeoutMs: number,
@@ -1204,13 +1210,9 @@ export class RDD<T> {
   ): Promise<PartialResult<BoundedDouble>> {
     const counts = new Map<number, bigint>();
     let observed = 0n;
-    const summarize = this.context.task(async function* (values: AsyncIterable<T>) {
-      let count = 0n;
-      for await (const _value of values) count += 1n;
-      yield count;
-    });
+    const summaries = this.#partitionCounts();
     return partialResult(timeoutMs, confidence, () => this.context._runJobWithResults(
-      this.mapPartitions(summarize),
+      summaries,
       async (_task, values) => {
         let count = 0n;
         for await (const value of values) count = value;
@@ -1235,18 +1237,18 @@ export class RDD<T> {
     const keyDescriptor = this.context.isRemote
       ? getRemoteTaskDescriptor(this.context.task(structuralKey))
       : undefined;
-    const summarize = this.context.task(async function* (values: AsyncIterable<T>) {
+    const summaries = this.#summarizePartitions(async (visit) => {
       const groups = new Map<unknown, [T, bigint]>();
-      for await (const value of values) {
+      await visit((value) => {
         const key = structuralKey(value) ?? value;
         const entry = groups.get(key);
         if (entry === undefined) groups.set(key, [value, 1n]);
         else entry[1] += 1n;
-      }
-      yield [...groups.values()];
+      });
+      return [...groups.values()];
     }, keyDescriptor === undefined ? {} : { structuralKey: remoteFunctionCapture(keyDescriptor) });
     return partialResult(timeoutMs, confidence, () => this.context._runJobWithResults(
-      this.mapPartitions(summarize),
+      summaries,
       async (_task, values) => {
         let groups: [T, bigint][] = [];
         for await (const value of values) groups = value;
@@ -1263,15 +1265,22 @@ export class RDD<T> {
 
   /** Summarizes numeric values in one pass over the partitions. */
   async stats(this: RDD<number>, options: { readonly signal?: AbortSignal } = {}): Promise<StatCounter> {
-    const summarize = this.context.task(numericPartitionStats);
-    const partials = await this.mapPartitions(summarize).collect(options);
+    const partials = await this.#summarizePartitions(numericPartitionStats).collect(options);
     const result = new StatCounter();
     for (const partial of partials) result._merge(partial);
     return result;
   }
 
   async sum(this: RDD<number>, options: { readonly signal?: AbortSignal } = {}): Promise<number> {
-    return (await this.stats(options)).sum();
+    const partials = await this.#summarizePartitions(async (visit) => {
+      let sum = 0;
+      await visit((value) => {
+        if (typeof value !== 'number') throw new TypeError('Numeric actions require number values');
+        sum += value;
+      });
+      return sum;
+    }).collect(options);
+    return partials.reduce((sum, partial) => sum + partial, 0);
   }
 
   async mean(this: RDD<number>, options: { readonly signal?: AbortSignal } = {}): Promise<number> {
@@ -1327,23 +1336,32 @@ export class RDD<T> {
       (index > 0 && (generated ? bound < bounds[index - 1]! : bound <= bounds[index - 1]!)))) {
       throw invalidArgument('histogram() bounds must be numbers and strictly increasing');
     }
-    const countBuckets = this.context.task(async function* (values: AsyncIterable<number>) {
-      const counts = Array<bigint>(bounds.length - 1).fill(0n);
-      for await (const value of values) {
+    const countBuckets = this.#summarizePartitions(async (visit) => {
+      const last = bounds.length - 1;
+      const counts = Array<bigint>(last).fill(0n);
+      const scale = last / (bounds[last]! - bounds[0]!);
+      await visit((value) => {
         if (typeof value !== 'number') throw new TypeError('Numeric actions require number values');
-        if (Number.isNaN(value) || value < bounds[0]! || value > bounds[bounds.length - 1]!) continue;
+        if (Number.isNaN(value) || value < bounds[0]! || value > bounds[last]!) return;
+        // Check the estimate against the actual bounds. Rounding can collapse
+        // adjacent bounds, and explicit buckets need not have equal widths.
+        const bucket = Math.floor((value - bounds[0]!) * scale);
+        if (bucket >= 0 && bucket < last && value >= bounds[bucket]! && value < bounds[bucket + 1]!) {
+          counts[bucket] = counts[bucket]! + 1n;
+          return;
+        }
         let low = 0;
-        let high = bounds.length - 1;
+        let high = last;
         while (low + 1 < high) {
           const middle = Math.floor((low + high) / 2);
           if (value < bounds[middle]!) high = middle;
           else low = middle;
         }
         counts[low] = counts[low]! + 1n;
-      }
-      yield counts;
+      });
+      return counts;
     }, { bounds });
-    const partials = await this.mapPartitions(countBuckets).collect(options);
+    const partials = await countBuckets.collect(options);
     const counts = Array<bigint>(bounds.length - 1).fill(0n);
     for (const partial of partials) {
       for (let index = 0; index < counts.length; index += 1) counts[index] = counts[index]! + partial[index]!;

@@ -2,6 +2,9 @@ import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
 
 export type MaybePromise<T> = T | Promise<T>;
 
+/** Feed a partition to a synchronous accumulator, awaiting asynchronous input as needed. */
+export type PartitionVisitor<T> = (add: (value: T) => void) => Promise<void>;
+
 export type SyncOrAsyncIterable<T> =
   | Iterable<T>
   | AsyncIterable<T>;

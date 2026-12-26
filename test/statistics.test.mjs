@@ -40,6 +40,18 @@ for (const remote of [false, true]) {
     await assert.rejects(values.histogram(0), /bucket count/);
     await assert.rejects(values.histogram([0, 2, 2]), /strictly increasing/);
     await assert.rejects(context.parallelize(['bad'], 1).stats(), /number values/);
+    await assert.rejects(context.parallelize(['bad'], 1).sum(), /number values/);
+
+    // Summation keeps the same partition boundaries and floating-point order as stats().
+    const mixed = context.parallelize([1e16, 1, -1e16, 1], 2).map(context.task(async value => value));
+    assert.equal(await mixed.sum(), 0);
+    assert.equal(await mixed.sum(), (await mixed.stats()).sum());
+    assert(Number.isNaN(await context.parallelize([Infinity, -Infinity], 2).sum()));
+
+    const uneven = context.parallelize([-1, 0, 1, 1.5, 2, 99, 100, 101, NaN], 3);
+    assert.deepEqual(await uneven.histogram([0, 1, 2, 100]), [[0, 1, 2, 100], [1n, 2n, 3n]]);
+    const tiny = context.parallelize([0, Number.MIN_VALUE, 2 * Number.MIN_VALUE], 2);
+    assert.deepEqual((await tiny.histogram(2))[1], [1n, 2n]);
   });
 }
 
@@ -48,4 +60,22 @@ test('statistics remain stable for values with a large offset', () => {
   assert.equal(stats.mean(), 1e12 + 2.5);
   assert.equal(stats.variance(), 1.25);
   assert.throws(() => stats.add('bad'), /number values/);
+});
+
+test('a failed numeric summary closes its input and preserves the original error', async (t) => {
+  const context = new SparkContext(new SparkConf({ master: 'local[1]' }));
+  t.after(() => context.stop());
+  let closed = false;
+  const values = context.range(0, 1).mapPartitions(async function* () {
+    try {
+      yield 1;
+      yield 'bad';
+      assert.fail('read past an invalid numeric row');
+    } finally {
+      closed = true;
+      throw new Error('cleanup failed');
+    }
+  });
+  await assert.rejects(values.sum(), /number values/);
+  assert.equal(closed, true);
 });
