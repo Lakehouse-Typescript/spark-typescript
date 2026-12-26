@@ -1,6 +1,7 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "paths": {},
     "rootDir": "type-tests",
     "outDir": ".type-tests",
     "noEmit": true

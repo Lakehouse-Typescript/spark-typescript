@@ -1,5 +1,10 @@
 {
   "compilerOptions": {
+    "paths": {
+      "spark-typescript/execution": ["./src/execution/index.ts"],
+      "spark-typescript/execution/spill": ["./src/execution/spill/index.ts"],
+      "spark-typescript/columnar": ["./src/execution/columnar.ts"]
+    },
     "target": "ES2022",
     "lib": ["ES2022"],
     "module": "NodeNext",
