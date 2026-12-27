@@ -56,7 +56,7 @@ taskset -c 0-7 spark-submit --master 'local[8]' --driver-memory 4g \
   benchmarks/tpch/run-spark.py "$FIXTURE" \
   --jvm-collect --warmup 1 --repeat 3 --report spark.json
 
-npm run tpch:compare -- typescript.json spark.json
+node benchmarks/tpch/compare.mjs typescript.json spark.json
 ```
 
 Add `--per-query` to the comparison to require a faster median for every
@@ -67,7 +67,7 @@ For independent repetitions, run both engines again in the opposite order.
 Combine the reports to calculate each median from all measured samples.
 
 ```sh
-npm run tpch:compare -- typescript.json spark.json \
+node benchmarks/tpch/compare.mjs typescript.json spark.json \
   --typescript-repeat typescript-repeat.json --spark-repeat spark-repeat.json
 ```
 

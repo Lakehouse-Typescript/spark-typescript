@@ -112,7 +112,8 @@ serializer. Both reject class instances, since a stored instance would lose its
 class. Convert instances to plain objects first.
 
 Actions return copies of persisted rows, so changing a collected row leaves the
-cache intact. Rows that contain class instances cannot be copied and are shared.
+cache intact. Rows containing class instances share their original references.
+Treat those rows as read-only.
 
 Call `unpersist()` to release partitions and choose another storage level.
 The context also releases its persisted files when it stops. Use
@@ -371,8 +372,8 @@ disk-backed worker shuffle blocks. Map tasks partition records on workers,
 reducer tasks fetch the matching blocks, and action completion releases the
 blocks. When a map output is lost, the driver recomputes it and prefers another
 worker for the replacement. Recovery follows the `spark.task.maxFailures` limit.
-Arrays and plain objects are grouped by their contents. Object property order
-does not affect equality. Dates, byte arrays, maps, and sets also support value
+Arrays and plain objects are grouped by their contents. Plain objects with
+the same properties compare equal in any property order. Dates, byte arrays, maps, and sets also support value
 comparison. Map and set entries use insertion order for comparison. Keep keys
 unchanged while an operation uses them.
 `repartition()` assigns rows round-robin in input partition order in both
@@ -492,8 +493,8 @@ modules can remain visible to later tasks.
 
 Tasks have a five-minute deadline per attempt. Set
 `spark.task.timeoutMs` or `SparkConf({ taskTimeoutMs })` to adjust it for
-long-running tasks. A value of zero disables the deadline. Time spent waiting for
-a free thread on a busy worker does not count. Remote attempts can
+long-running tasks. A value of zero disables the deadline. The clock starts when a worker
+thread is available, excluding queue time. Remote attempts can
 retry on another configured worker. The driver stops using an executor that
 refuses connections or misses several heartbeats, moves its tasks, and
 recomputes its shuffle output. Local `local[n]` runs a failed task once.
@@ -693,7 +694,7 @@ Use these results from comparisons with Apache Spark 4.1.4 when porting a job.
 - `0` and `-0` are the same key, as in a JavaScript `Map`.
 - `pipe()` also returns output that background processes write after the command
   exits. Spark can miss it.
-- `show()` prints `null` instead of `NULL`, and whole doubles without `.0`.
+- `show()` prints lowercase `null` and formats whole doubles as integers.
 - Shuffle output is computed again for each action. Use `cache()` to reuse it.
 
 ## Development
