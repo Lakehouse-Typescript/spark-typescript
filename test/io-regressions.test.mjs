@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -88,18 +87,17 @@ test('piped commands keep output that descendants write after the command exits'
 
 test('a background process cannot keep a pipe open forever', posixOnly, async (t) => {
   const context = start(t);
-  const timers = t.mock.method(globalThis, 'setTimeout');
-  const warning = once(process, 'warning');
-  const running = context.parallelize([1], 1).pipe(['sh', '-c', 'sleep 60 & echo started']).collect();
-  while (!timers.mock.calls.some(({ arguments: [, wait] }) => wait === 10_000)) await delay(5);
-  // Run the ten-second timer now.
-  const { arguments: [callback], result: timer } = timers.mock.calls
-    .find(({ arguments: [, wait] }) => wait === 10_000);
-  clearTimeout(timer);
-  await delay(100);
-  callback();
-  assert.deepEqual(await running, ['started']);
-  assert.match((await warning)[0].message, /stopped background processes of sh/);
+  const warnings = t.mock.method(process, 'emitWarning', () => {});
+  const schedule = globalThis.setTimeout;
+  const timers = t.mock.method(globalThis, 'setTimeout', (callback, wait, ...args) =>
+    schedule(callback, wait === 10_000 ? 100 : wait, ...args));
+  // Read to EOF so the command always gets the ten-second grace period.
+  const rows = await context.parallelize([1], 1)
+    .pipe(['sh', '-c', 'cat >/dev/null; sleep 60 & echo started'])
+    .collect({ signal: AbortSignal.timeout(5_000) });
+  assert.deepEqual(rows, ['started']);
+  assert.ok(timers.mock.calls.some(({ arguments: [, wait] }) => wait === 10_000));
+  assert.match(warnings.mock.calls[0].arguments[0], /stopped background processes of sh/);
 });
 
 test('piped commands may close their input before they finish', posixOnly, async (t) => {
