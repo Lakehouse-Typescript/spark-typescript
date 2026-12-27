@@ -532,6 +532,12 @@ with `SparkWorkerServer` to call `close()` on scope exit.
 Keep the context in scope through the final action. Cleanup waits for the same shutdown
 sequence as an explicit stop.
 
+## Narrow caught errors
+
+Import `isSparkError` from `spark-typescript` or `spark-typescript/errors`.
+`isSparkError(error, 'TASK_FAILED')` narrows `error.code` to `'TASK_FAILED'`.
+Pass several values to match any of them, or just `error` to match the class.
+
 ## Development
 
 ```sh

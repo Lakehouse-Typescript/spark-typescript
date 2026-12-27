@@ -31,3 +31,4 @@ export { PairRDD, defaultPartition } from './pair-rdd.js';
 export { HashPartitioner } from './pair-rdd.js';
 export type { KeyPartitioner, Pair, Partitioner } from './pair-rdd.js';
 export type { SparkJobPlan, SparkStagePlan } from './scheduler.js';
+export { isSparkError } from './errors.js';

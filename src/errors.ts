@@ -26,3 +26,19 @@ export function isSparkErrorCode(value: unknown): value is SparkErrorCode {
 export function invalidArgument(message: string): SparkError {
   return new SparkError('INVALID_ARGUMENT', message);
 }
+
+/** Match SparkError and optionally narrow its code. */
+export function isSparkError<
+  Value extends SparkError['code'],
+>(
+  error: unknown, code: Value, ...others: Value[]
+): error is SparkError & { readonly code: Value };
+export function isSparkError(
+  error: unknown, ...codes: SparkError['code'][]
+): error is SparkError;
+export function isSparkError(
+  error: unknown, ...codes: SparkError['code'][]
+): error is SparkError {
+  return error instanceof SparkError &&
+    (codes.length === 0 || codes.includes(error.code));
+}
