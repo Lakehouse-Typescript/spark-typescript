@@ -18,10 +18,12 @@ import {
 } from './execution.js';
 import {
   arrayRows,
+  cartesianRows,
   concatenatedRows,
   deferredRows,
   detachedRows,
   drainRows,
+  emptyRows,
   filterRows,
   flatMapRows,
   generatedRows,
@@ -39,8 +41,9 @@ import {
 import { pipeCommandArguments, pipePartition } from './pipe.js';
 import { collectKeySet } from './key-membership.js';
 import { keyStructure, SparkKeyMap } from './key-map.js';
-import { compareValues, sortValues } from './ordering.js';
-import { numericPartitionStats, StatCounter } from './statistics.js';
+import { compareValues } from './ordering.js';
+import { orderedCandidates, orderedComparator, orderedPartition } from './ordered-actions.js';
+import { numericSummary, StatCounter } from './statistics.js';
 import { copiedRows, copyCachedRow, copyLocalAccumulator, copyShuffleValue } from './shuffle-value.js';
 import { parseMemoryLimitBytes } from './memory.js';
 import { PartitionCache } from './partition-cache.js';
@@ -73,8 +76,10 @@ import type {
 import {
   poissonSample,
   randomBelow,
-  randomIndex,
+  replacementCounts,
+  samplePositions,
   seededRandom,
+  shuffleSample,
   validateSampleFraction,
 } from './sampling.js';
 
@@ -616,10 +621,16 @@ export class RDD<T> {
       (partitionId, evaluation) => new RowStream(deferredRows(async () => {
         const leftPartition = Math.floor(partitionId / right.numPartitions);
         const rightPartition = partitionId % right.numPartitions;
+        if (left.numPartitions === 1) {
+          return cartesianRows(left._rows(leftPartition, evaluation),
+            deferredRows(() => right._rows(rightPartition, evaluation)), evaluation.signal);
+        }
+        // Several left partitions can reuse the same materialized right partition.
         const rightRows = await evaluation.getOrCreate(
           rightPartitionKeys[rightPartition],
           () => collectAsync(right.computePartition(rightPartition, evaluation), evaluation.signal),
         );
+        if (rightRows.length === 0) return emptyRows();
         return flatMapRows(
           left._rows(leftPartition, evaluation),
           (leftValue) => new RowStream(generatedRows(
@@ -682,34 +693,29 @@ export class RDD<T> {
   zipWithIndex(): RDD<readonly [T, bigint]> {
     const parent = this;
     const offsetsKey = Symbol('zipWithIndex-offsets');
-    const remoteCounts = this.context.isRemote ? this.#partitionCounts() : undefined;
-    const remotePlan: RemoteRDDPlanProvider | undefined = remoteCounts === undefined
+    const startIndex = async (partitionId: number, evaluation: EvaluationContext): Promise<bigint> => {
+      if (partitionId === 0) return 0n;
+      const offsets = await evaluation.getOrCreate(offsetsKey, async () => {
+        // The final partition's size never contributes to an index.
+        const ids = Array.from({ length: parent.numPartitions - 1 }, (_, id) => id);
+        const knownSize = parent.#knownPartitionSize;
+        const counts = knownSize !== undefined && !parent.isCheckpointed()
+          ? ids.map(knownSize)
+          : parent.context.isRemote
+            ? await evaluation.runPartitions(parent.#partitionCounts(),
+              (_id, values) => readPartitionCount(values), ids)
+            : await evaluation.runPartitions(parent,
+              (_id, values) => countRows(values, evaluation.signal), ids);
+        const starts = [0n];
+        for (const count of counts) starts.push(starts.at(-1)! + count);
+        return starts;
+      });
+      return offsets[partitionId]!;
+    };
+    const remotePlan: RemoteRDDPlanProvider | undefined = !this.context.isRemote
       ? undefined
       : async (partitionId, evaluation) => {
-          const offsets = await evaluation.getOrCreate(offsetsKey, async () => {
-            if (parent.numPartitions <= 1) return [0n];
-            const counts = await evaluation.collectPartitions(remoteCounts);
-            if (counts.length !== parent.numPartitions) {
-              throw new SparkError(
-                'TASK_FAILED',
-                'zipWithIndex did not receive a row count for every partition',
-              );
-            }
-            const result: bigint[] = [];
-            let offset = 0n;
-            for (const partitionCounts of counts) {
-              const count = partitionCounts[0];
-              if (partitionCounts.length !== 1 || typeof count !== 'bigint' || count < 0n) {
-                throw new SparkError(
-                  'TASK_FAILED',
-                  'zipWithIndex received an invalid partition row count',
-                );
-              }
-              result.push(offset);
-              offset += count;
-            }
-            return result;
-          });
+          const start = await startIndex(partitionId, evaluation);
           const plan = await parent._remotePlanFor(partitionId, evaluation);
           if (plan === undefined) {
             throw new SparkError(
@@ -721,7 +727,7 @@ export class RDD<T> {
             ...plan,
             operations: [
               ...plan.operations,
-              { kind: 'zipWithIndex', start: offsets[partitionId] ?? 0n },
+              { kind: 'zipWithIndex', start },
             ],
           };
         };
@@ -730,21 +736,7 @@ export class RDD<T> {
       this.numPartitions,
       [this],
       (partitionId, evaluation) => new RowStream(deferredRows(async () => {
-        const offsets = await evaluation.getOrCreate(offsetsKey, async () => {
-          if (parent.numPartitions <= 1) return [0n];
-          const result: bigint[] = [];
-          let offset = 0n;
-          const counts = await evaluation.runPartitions(
-            parent,
-            (_partitionId, values) => countRows(values, evaluation.signal),
-          );
-          for (const count of counts) {
-            result.push(offset);
-            offset += count;
-          }
-          return result;
-        });
-        let index = offsets[partitionId] ?? 0n;
+        let index = await startIndex(partitionId, evaluation);
         return mapRows(parent._rows(partitionId, evaluation), (value) => [value, index++] as const);
       })),
       undefined,
@@ -883,24 +875,28 @@ export class RDD<T> {
       return [];
     }
 
+    const signal = this.context._outputSignal(options.signal);
+    const range = this.#rangeSource();
+    if (range) {
+      const total = await this.count(options);
+      const positions = await samplePositions(total, withReplacement, count, seed, signal);
+      return positions.map(position => {
+        const value = range.start + position * range.step;
+        return (range.outputBigInt ? value : Number(value)) as T;
+      });
+    }
     if (this.context.isRemote) {
-      return this.#takeSampleRemote(withReplacement, count, seed, options);
+      const counts = await this.#collectPartitionCounts(options);
+      const total = counts.reduce((sum, size) => sum + size, 0n);
+      const positions = await samplePositions(total, withReplacement, count, seed, signal);
+      return this.#takeSampleRemote(counts, positions, options);
     }
 
-    const signal = options.signal ?? new AbortController().signal;
     const random = seededRandom(seed, 0);
     if (withReplacement) {
-      const totalCount = await this.count(options);
-      if (totalCount === 0n) return [];
-      const selectedPositions = new Map<bigint, number>();
-      for (let sample = 0; sample < count; sample += 1) {
-        const position = randomBelow(random, totalCount);
-        selectedPositions.set(
-          position,
-          (selectedPositions.get(position) ?? 0) + 1,
-        );
-      }
-
+      const total = await this.count(options);
+      if (total === 0n) return [];
+      const selectedPositions = await replacementCounts(total, count, random, signal);
       const samples: T[] = [];
       let position = 0n;
       await drainRows(this.toLocalIterator(options), signal, (value) => {
@@ -908,11 +904,7 @@ export class RDD<T> {
         for (let copy = 0; copy < copies; copy += 1) samples.push(value);
         position += 1n;
       });
-      for (let index = samples.length - 1; index > 0; index -= 1) {
-        const target = randomIndex(random, index + 1);
-        [samples[index], samples[target]] = [samples[target]!, samples[index]!];
-      }
-      return samples;
+      return shuffleSample(samples, random, signal);
     }
 
     const reservoir: T[] = [];
@@ -926,26 +918,15 @@ export class RDD<T> {
         if (target < BigInt(count)) reservoir[Number(target)] = value;
       }
     });
-    for (let index = reservoir.length - 1; index > 0; index -= 1) {
-      const target = randomIndex(random, index + 1);
-      [reservoir[index], reservoir[target]] = [reservoir[target]!, reservoir[index]!];
-    }
-    return reservoir;
+    return shuffleSample(reservoir, random, signal);
   }
 
   async #takeSampleRemote(
-    withReplacement: boolean,
-    count: number,
-    seed: number,
+    counts: readonly bigint[],
+    positions: readonly bigint[],
     options: { readonly signal?: AbortSignal },
   ): Promise<T[]> {
-    const partitionCounts = await this.#partitionCounts().collect(options);
-    const selectionsByPartition = createTakeSampleSelections(
-      partitionCounts,
-      withReplacement,
-      count,
-      seed,
-    );
+    const selectionsByPartition = createTakeSampleSelections(counts, positions);
     const selectPartition = this.context.task(async function* (
       partitionId: number,
       values: AsyncIterable<T>,
@@ -1137,7 +1118,7 @@ export class RDD<T> {
 
   async count(options: { readonly signal?: AbortSignal } = {}): Promise<bigint> {
     if (this.context.isRemote) {
-      const counts = await this.#partitionCounts().collect(options);
+      const counts = await this.#collectPartitionCounts(options);
       return counts.reduce((total, count) => total + count, 0n);
     }
     const knownSize = this.#knownPartitionSize;
@@ -1176,12 +1157,39 @@ export class RDD<T> {
     }, descriptor ? { summarize: remoteFunctionCapture(descriptor) } : {}));
   }
 
+  /** Only a bare range can answer actions without evaluating user callbacks. */
+  #rangeSource() {
+    const plan = this.#remotePlan;
+    return plan && typeof plan !== 'function' && plan.source.kind === 'range' &&
+      plan.operations.length === 0 && this.#dependencies.length === 0 &&
+      !this.#shouldCache && !this.#checkpointRequested && !this.isCheckpointed()
+      ? plan.source : undefined;
+  }
+
   #partitionCounts(): RDD<bigint> {
+    const range = this.#rangeSource();
+    if (range) {
+      const { length, numPartitions } = range;
+      // Use the same bigint boundaries as rangeRows, including for very wide ranges.
+      return this.mapPartitionsWithIndex(this.context.task((id: number) => {
+        const start = length * BigInt(id) / BigInt(numPartitions);
+        return [length * BigInt(id + 1) / BigInt(numPartitions) - start];
+      }, { length, numPartitions }));
+    }
     return this.#summarizePartitions(async (visit) => {
       let count = 0n;
       await visit(() => { count += 1n; });
       return count;
     });
+  }
+
+  #collectPartitionCounts(options: { readonly signal?: AbortSignal }): Promise<bigint[]> {
+    return this.context.runJob(this.#partitionCounts(),
+      (_task, rows) => readPartitionCount(rows), undefined, options);
+  }
+
+  #collectSummaries(options: { readonly signal?: AbortSignal }): Promise<T[]> {
+    return this.context.runJob(this, (_task, rows) => readSummary(rows), undefined, options);
   }
 
   /** Returns an estimate after the timeout and an exact result when the job finishes. */
@@ -1190,22 +1198,18 @@ export class RDD<T> {
     confidence = 0.95,
     options: { readonly signal?: AbortSignal } = {},
   ): Promise<PartialResult<BoundedDouble>> {
-    const counts = new Map<number, bigint>();
+    let completed = 0;
     let observed = 0n;
     const summaries = this.#partitionCounts();
     return partialResult(timeoutMs, confidence, () => this.context._runJobWithResults(
       summaries,
-      async (_task, values) => {
-        let count = 0n;
-        for await (const value of values) count = value;
-        return count;
-      },
-      (partitionId, count) => {
-        counts.set(partitionId, count);
+      (_task, values) => readPartitionCount(values),
+      (_partitionId, count) => {
+        completed++;
         observed += count;
       },
       options,
-    ), () => boundedCount(observed, counts.size, this.numPartitions, confidence));
+    ), () => boundedCount(observed, completed, this.numPartitions, confidence));
   }
 
   /** Estimates counts for observed values and provides the final exact counts. */
@@ -1220,25 +1224,38 @@ export class RDD<T> {
       ? getRemoteTaskDescriptor(this.context.task(structuralKey))
       : undefined;
     const summaries = this.#summarizePartitions(async (visit) => {
-      const groups = new Map<unknown, [T, bigint]>();
+      const identities = new Map<unknown, [T, bigint]>();
+      const structures = new Map<unknown, [T, bigint]>();
+      const entries: [T, bigint][] = [];
       await visit((value) => {
-        const key = structuralKey(value) ?? value;
+        const structure = value !== null && typeof value === 'object' ? structuralKey(value) : undefined;
+        const groups = structure === undefined ? identities : structures;
+        const key = structure ?? value;
         const entry = groups.get(key);
-        if (entry === undefined) groups.set(key, [value, 1n]);
-        else entry[1] += 1n;
+        if (entry === undefined) {
+          const first: [T, bigint] = [value, 1n];
+          groups.set(key, first);
+          entries.push(first);
+        } else entry[1] += 1n;
       });
-      return [...groups.values()];
+      return entries;
     }, keyDescriptor === undefined ? {} : { structuralKey: remoteFunctionCapture(keyDescriptor) });
     return partialResult(timeoutMs, confidence, () => this.context._runJobWithResults(
       summaries,
-      async (_task, values) => {
-        let groups: [T, bigint][] = [];
-        for await (const value of values) groups = value;
-        return groups;
-      },
+      (_task, values) => readSummary(values),
       (_partitionId, groups) => {
+        if (!Array.isArray(groups)) throw new SparkError('TASK_FAILED', 'Invalid partition counts');
         completed += 1;
-        for (const [value, count] of groups) counts.set(value, (counts.get(value) ?? 0n) + count);
+        for (const pair of groups) {
+          if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[1] !== 'bigint' || pair[1] <= 0n) {
+            throw new SparkError('TASK_FAILED', 'Invalid partition count entry');
+          }
+          const [value, count] = pair;
+          const structure = keyStructure(value);
+          const entry = counts.find(value, structure);
+          if (entry === undefined) counts.add(value, count, structure);
+          else entry.value += count;
+        }
       },
       options,
     ), (complete) => {
@@ -1253,7 +1270,14 @@ export class RDD<T> {
 
   /** Summarizes numeric values in one pass over the partitions. */
   async stats(this: RDD<number>, options: { readonly signal?: AbortSignal } = {}): Promise<StatCounter> {
-    const partials = await this.#summarizePartitions(numericPartitionStats).collect(options);
+    const descriptor = this.context.isRemote
+      ? getRemoteTaskDescriptor(this.context.task(numericSummary))
+      : undefined;
+    const partials = await this.#summarizePartitions(async (visit) => {
+      const summary = numericSummary();
+      await visit(summary.add);
+      return summary.state;
+    }, descriptor ? { numericSummary: remoteFunctionCapture(descriptor) } : {}).#collectSummaries(options);
     const result = new StatCounter();
     for (const partial of partials) result._merge(partial);
     return result;
@@ -1267,8 +1291,11 @@ export class RDD<T> {
         sum += value;
       });
       return sum;
-    }).collect(options);
-    return partials.reduce((sum, partial) => sum + partial, 0);
+    }).#collectSummaries(options);
+    return partials.reduce((sum, partial) => {
+      if (typeof partial !== 'number') throw new SparkError('TASK_FAILED', 'Invalid partition sum');
+      return sum + partial;
+    }, 0);
   }
 
   async mean(this: RDD<number>, options: { readonly signal?: AbortSignal } = {}): Promise<number> {
@@ -1302,14 +1329,36 @@ export class RDD<T> {
       if (!Number.isSafeInteger(buckets) || buckets < 1 || buckets > 1_000_000) {
         throw invalidArgument('histogram() bucket count must be between 1 and 1000000');
       }
-      const summary = await this.stats(options);
-      if (summary.count() === 0n) return [[], []];
-      const min = summary.min();
-      const max = summary.max();
+      // Automatic bounds only need extrema and a count for constant inputs.
+      const partials = await this.#summarizePartitions(async visit => {
+        let min = Infinity;
+        let max = -Infinity;
+        let count = 0n;
+        await visit(value => {
+          if (typeof value !== 'number') throw new TypeError('Numeric actions require number values');
+          min = Math.min(min, value);
+          max = Math.max(max, value);
+          count++;
+        });
+        return { min, max, count };
+      }).#collectSummaries(options);
+      let min = Infinity;
+      let max = -Infinity;
+      let total = 0n;
+      for (const partial of partials) {
+        if (typeof partial?.count !== 'bigint' || partial.count < 0n ||
+          typeof partial.min !== 'number' || typeof partial.max !== 'number') {
+          throw new SparkError('TASK_FAILED', 'Invalid histogram partition bounds');
+        }
+        min = Math.min(min, partial.min);
+        max = Math.max(max, partial.max);
+        total += partial.count;
+      }
+      if (total === 0n) return [[], []];
       if (!Number.isFinite(min) || !Number.isFinite(max)) {
         throw invalidArgument('histogram() requires finite values to calculate bucket bounds');
       }
-      if (min === max) return [[min, max], [summary.count()]];
+      if (min === max) return [[min, max], [total]];
       const span = max - min;
       bounds = Array.from({ length: buckets + 1 }, (_, index) =>
         index === buckets ? max
@@ -1349,11 +1398,24 @@ export class RDD<T> {
       });
       return counts;
     }, { bounds });
-    const partials = await countBuckets.collect(options);
     const counts = Array<bigint>(bounds.length - 1).fill(0n);
-    for (const partial of partials) {
-      for (let index = 0; index < counts.length; index += 1) counts[index] = counts[index]! + partial[index]!;
-    }
+    await this.context._runJobWithResults(
+      countBuckets,
+      (_task, rows) => readSummary(rows),
+      (_id, partial) => {
+        if (!Array.isArray(partial) || partial.length !== counts.length) {
+          throw new SparkError('TASK_FAILED', 'Invalid histogram partition result');
+        }
+        for (let index = 0; index < counts.length; index++) {
+          const count = partial[index];
+          if (typeof count !== 'bigint' || count < 0n) {
+            throw new SparkError('TASK_FAILED', 'Invalid histogram bucket count');
+          }
+          counts[index] = counts[index]! + count;
+        }
+      },
+      options,
+    );
     return [bounds, counts];
   }
 
@@ -1412,9 +1474,25 @@ export class RDD<T> {
       options.signal?.throwIfAborted();
       return [];
     }
-    const orderedCompare = ascending
-      ? compare
-      : (left: T, right: T) => compare(right, left);
+    const range = compare === compareValues ? this.#rangeSource() : undefined;
+    if (range) {
+      const { start, step, length, outputBigInt, numPartitions } = range;
+      const size = length < BigInt(count) ? length : BigInt(count);
+      const forward = (step > 0n) === ascending;
+      const first = forward ? start : start + (length - 1n) * step;
+      const stride = forward ? step : -step;
+      // Assign each requested position to one task, including for descending ranges.
+      return this.mapPartitionsWithIndex(this.context.task(function* (id: number) {
+        const from = size * BigInt(id) / BigInt(numPartitions);
+        const to = size * BigInt(id + 1) / BigInt(numPartitions);
+        let value = first + from * stride;
+        for (let i = from; i < to; i++, value += stride) {
+          yield (outputBigInt ? value : Number(value)) as T;
+        }
+      }, { size, first, stride, numPartitions, outputBigInt })).collect(options);
+    }
+    const orderedCompare = orderedComparator(compare, ascending);
+    let source: RDD<T> = this;
     const comparatorDescriptor = compare === compareValues
       ? undefined
       : getRemoteTaskDescriptor(compare);
@@ -1444,44 +1522,33 @@ export class RDD<T> {
           ],
         };
       };
-      const partialRDD = this.derive(
+      source = this.derive(
         'MapPartitionsRDD',
         this.numPartitions,
         [this],
-        (partitionId, evaluation) => new RowStream(deferredRows(async () => {
-          const candidates: T[] = [];
-          await drainRows(parent.computePartition(partitionId, evaluation), evaluation.signal,
-            (value) => addOrderedCandidate(candidates, value, count, orderedCompare));
-          return arrayRows(sortValues(candidates, orderedCompare));
-        })),
+        (partitionId, evaluation) => new RowStream(deferredRows(async () => arrayRows(
+          await orderedPartition(parent.computePartition(partitionId, evaluation),
+            count, orderedCompare, evaluation.signal),
+        ))),
         undefined,
         remotePlan,
       );
-      const partials = await partialRDD.collect(options);
-      const result: T[] = [];
-      for (const partial of partials) {
-        addOrderedCandidate(result, partial, count, orderedCompare);
-      }
-      return sortValues(result, orderedCompare);
     }
-    const partials = await this.context.runJob(
-      this,
-      async (task, values) => {
-        const partitionRows: T[] = [];
-        await drainRows(values, task.signal,
-          (value) => addOrderedCandidate(partitionRows, value, count, orderedCompare));
-        return sortValues(partitionRows, orderedCompare);
+    const result = orderedCandidates(count, orderedCompare);
+    await this.context._runJobWithResults(
+      source,
+      (task, rows) => source === this
+        ? orderedPartition(rows, count, orderedCompare, task.signal)
+        : collectAsync(rows, task.signal),
+      (partition, rows) => {
+        // Each partition is sorted. Once a row misses the cutoff, so do the rest.
+        for (let index = 0; index < rows.length; index++) {
+          if (!result.add(rows[index]!, partition, index)) break;
+        }
       },
-      undefined,
       options,
     );
-    const result: T[] = [];
-    for (const partial of partials) {
-      for (const value of partial) {
-        addOrderedCandidate(result, value, count, orderedCompare);
-      }
-    }
-    return this._separateFromCache(sortValues(result, orderedCompare));
+    return this._separateFromCache(await result.sorted(options.signal));
   }
 
   async top(
@@ -1841,6 +1908,8 @@ export class RDD<T> {
     evaluation: EvaluationContext,
     useMaterializedData = true,
   ): Promise<RemoteRDDPlan | undefined> {
+    // Fused worker operations evaluate their parents without calling computePartition.
+    this.#hasBeenEvaluated = true;
     if (this.#checkpointDirectory !== undefined && (!useMaterializedData || !this.#shouldCache)) {
       const plan = this.context._workerCheckpointPlan(this.#checkpointDirectory, partitionId, this.numPartitions);
       if (plan) return plan;
@@ -2104,52 +2173,12 @@ export class RDD<T> {
 
 function createTakeSampleSelections(
   partitionCounts: readonly bigint[],
-  withReplacement: boolean,
-  count: number,
-  seed: number,
+  selectedPositions: readonly bigint[],
 ): (readonly (readonly [bigint, number])[])[] {
-  const totalCount = partitionCounts.reduce((total, value) => total + value, 0n);
   const selections = Array.from(
     { length: partitionCounts.length },
     () => [] as (readonly [bigint, number])[],
   );
-  if (totalCount === 0n) return selections;
-
-  const random = seededRandom(seed, 0);
-  let selectedPositions: bigint[];
-  if (withReplacement) {
-    const selectedCounts = new Map<bigint, number>();
-    for (let sample = 0; sample < count; sample += 1) {
-      const position = randomBelow(random, totalCount);
-      selectedCounts.set(position, (selectedCounts.get(position) ?? 0) + 1);
-    }
-    selectedPositions = [];
-    for (const [position, copies] of [...selectedCounts]
-      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) {
-      for (let copy = 0; copy < copies; copy += 1) selectedPositions.push(position);
-    }
-  } else {
-    selectedPositions = [];
-    let seen = 0n;
-    for (let position = 0n; position < totalCount; position += 1n) {
-      seen += 1n;
-      if (selectedPositions.length < count) {
-        selectedPositions.push(position);
-      } else {
-        const target = randomBelow(random, seen);
-        if (target < BigInt(count)) selectedPositions[Number(target)] = position;
-      }
-    }
-  }
-
-  for (let index = selectedPositions.length - 1; index > 0; index -= 1) {
-    const target = randomIndex(random, index + 1);
-    [selectedPositions[index], selectedPositions[target]] = [
-      selectedPositions[target]!,
-      selectedPositions[index]!,
-    ];
-  }
-
   const partitionEnds: bigint[] = [];
   let end = 0n;
   for (const partitionCount of partitionCounts) {
@@ -2227,6 +2256,26 @@ function failedStream<T>(error: unknown): RowStream<T> {
   return new RowStream<T>({ next() { throw error; } });
 }
 
+async function readSummary<T>(rows: AsyncIterable<T>): Promise<T> {
+  let found = false;
+  let result: T | undefined;
+  for await (const row of rows) {
+    if (found) throw new SparkError('TASK_FAILED', 'Expected one summary per partition');
+    found = true;
+    result = row;
+  }
+  if (!found) throw new SparkError('TASK_FAILED', 'Expected one summary per partition');
+  return result!;
+}
+
+async function readPartitionCount(rows: AsyncIterable<bigint>): Promise<bigint> {
+  const count = await readSummary(rows);
+  if (typeof count !== 'bigint' || count < 0n) {
+    throw new SparkError('TASK_FAILED', 'Received an invalid partition row count');
+  }
+  return count;
+}
+
 async function countRows(values: AsyncIterable<unknown>, signal: AbortSignal): Promise<bigint> {
   let count = 0;
   await drainRows(values, signal, () => { count += 1; });
@@ -2277,41 +2326,6 @@ async function foldPartition<T, U>(
 function cloneSeed<T>(seed: T): T {
   if (seed === undefined || seed === null || typeof seed !== 'object') return seed;
   return copyLocalAccumulator(seed);
-}
-
-function addOrderedCandidate<T>(
-  heap: T[],
-  value: T,
-  limit: number,
-  compare: (left: T, right: T) => number,
-): void {
-  if (heap.length < limit) {
-    heap.push(value);
-    let index = heap.length - 1;
-    while (index > 0) {
-      const parent = Math.floor((index - 1) / 2);
-      if (compare(heap[index] as T, heap[parent] as T) <= 0) break;
-      [heap[parent], heap[index]] = [heap[index] as T, heap[parent] as T];
-      index = parent;
-    }
-    return;
-  }
-
-  if (compare(value, heap[0] as T) >= 0) return;
-  heap[0] = value;
-  let parent = 0;
-  for (;;) {
-    const left = parent * 2 + 1;
-    if (left >= heap.length) return;
-    const right = left + 1;
-    const worse = right < heap.length &&
-        compare(heap[left] as T, heap[right] as T) < 0
-      ? right
-      : left;
-    if (compare(heap[worse] as T, heap[parent] as T) <= 0) return;
-    [heap[parent], heap[worse]] = [heap[worse] as T, heap[parent] as T];
-    parent = worse;
-  }
 }
 
 /** Removes a directory to which cancelled tasks may still be writing. */

@@ -93,6 +93,7 @@ export class RowStream<T> implements AsyncIterableIterator<T, void, undefined> {
 
   /** Closes the source, but does not wait for a request that may never settle. */
   async release(): Promise<void> {
+    if (this.#finished) return;
     const waiting = this.#pending !== undefined;
     const closing = this.return().then(() => undefined, () => undefined);
     if (!waiting) await closing;
@@ -368,6 +369,36 @@ export function concatenatedRows<T>(
     }
   };
   return { next, return: () => current?.return?.() };
+}
+
+/** Stream the first group of pairs while saving the right rows for subsequent groups. */
+export function cartesianRows<T, U>(
+  left: RowIterator<T>,
+  right: RowIterator<U>,
+  signal: AbortSignal,
+): RowIterator<readonly [T, U]> {
+  let first = true;
+  const saved: U[] = [];
+  const stop = async (): Promise<RowStep<T>> => {
+    await left.return?.();
+    return finishedStep;
+  };
+  const outer: RowIterator<T> = {
+    // An empty right partition makes the rest of the left input redundant.
+    next: () => first || saved.length > 0 ? left.next() : stop(),
+    return: () => left.return?.(),
+  };
+  return flatMapRows(outer, value => {
+    if (first) {
+      first = false;
+      return new RowStream(mapRows(right, item => {
+        saved.push(item);
+        return [value, item] as const;
+      }));
+    }
+    return new RowStream(generatedRows(saved.length, signal,
+      index => [value, saved[index]!] as const));
+  }, signal);
 }
 
 /** Pull left before right so both inputs can share one task slot. */

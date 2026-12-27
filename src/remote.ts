@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { deserialize, serialize } from 'node:v8';
 import { collectKeySet } from './key-membership.js';
 import { keyStructure, SparkKeyMap } from './key-map.js';
-import { compareValues as compareDefaultKeys, sortValues } from './ordering.js';
+import { compareValues as compareDefaultKeys } from './ordering.js';
+import { orderedComparator, orderedPartition } from './ordered-actions.js';
 import { sliceStart } from './context-config.js';
 import { pipePartition } from './pipe.js';
 import type { PipeOptions, PipeTextEncoding } from './pipe.js';
@@ -14,6 +15,7 @@ import { callbackRows, collectAsync, TaskContext } from './execution.js';
 import type { EvaluationContext } from './execution.js';
 import {
   arrayRows,
+  cartesianRows,
   concatenatedRows,
   deferredRows,
   drainRows,
@@ -30,6 +32,7 @@ import {
   type MaybePromise,
   type RowIterator,
   type SyncOrAsyncIterable,
+  zipRows,
 } from './rows.js';
 import { poissonSample, seededRandom } from './sampling.js';
 import type {
@@ -586,13 +589,8 @@ export async function executeRemotePlan(
     readFile,
     readConnector,
   );
-  const collectParents = async (
-    source: Extract<RemoteRDDSource, { readonly kind: 'cartesian' | 'zip' | 'zipPartitions' }>,
-  ): Promise<readonly [unknown[], unknown[]]> => {
-    const leftRows = await executeParent(source.left, source.leftPartitionId);
-    const rightRows = await executeParent(source.right, source.rightPartitionId);
-    return [await collectAsync(leftRows, signal), await collectAsync(rightRows, signal)];
-  };
+  const parentRows = (parent: RemoteRDDPlan, id: number): RowIterator<unknown> =>
+    deferredRows(async () => rowsOf(await executeParent(parent, id)));
 
   let rows: RowIterator<unknown>;
   if (plan.source.kind === 'delta' || plan.source.kind === 'lance' || plan.source.kind === 'kafka' || plan.source.kind === 'iceberg') {
@@ -620,24 +618,16 @@ export async function executeRemotePlan(
     if (resolveShuffle === undefined) {
       throw invalidArgument('Remote cogroup shuffle is unavailable on this worker');
     }
-    const [leftInput, rightInput] = await Promise.all([
-      resolveShuffleValues(resolveShuffle, plan.source.left, signal),
-      resolveShuffleValues(resolveShuffle, plan.source.right, signal),
-    ]);
-    const [leftRows, rightRows] = await Promise.all([
-      collectAsync(leftInput, signal),
-      collectAsync(rightInput, signal),
-    ]);
     const groups = new SparkKeyMap<unknown, readonly [unknown[], unknown[]]>();
-    const addRows = (input: unknown[], side: 0 | 1): Promise<void> =>
-      drainRows(new RowStream(arrayRows(input)), signal, (row) => {
+    const addRows = (input: AsyncIterable<unknown>, side: 0 | 1): Promise<void> =>
+      drainRows(input, signal, (row) => {
         const [key, value] = remotePair(row, 'cogroup');
         const structure = keyStructure(key);
         const group = groups.find(key, structure) ?? groups.add(key, [[], []], structure);
         group.value[side].push(value);
       });
-    await addRows(leftRows, 0);
-    await addRows(rightRows, 1);
+    await addRows(await resolveShuffleValues(resolveShuffle, plan.source.left, signal), 0);
+    await addRows(await resolveShuffleValues(resolveShuffle, plan.source.right, signal), 1);
     const { records } = groups;
     rows = generatedRows(records.length, signal, (index) => {
       const { key, value } = records[index]!;
@@ -652,10 +642,8 @@ export async function executeRemotePlan(
       return rowsOf(await executeParent(parents[index]!, parentPartitionIds[index]!));
     }));
   } else if (plan.source.kind === 'cartesian') {
-    const [leftValues, rightValues] = await collectParents(plan.source);
-    const width = rightValues.length;
-    rows = generatedRows(leftValues.length * width, signal, (index) =>
-      [leftValues[Math.floor(index / width)], rightValues[index % width]] as const);
+    const { left, right, leftPartitionId, rightPartitionId } = plan.source;
+    rows = cartesianRows(parentRows(left, leftPartitionId), parentRows(right, rightPartitionId), signal);
   } else if (plan.source.kind === 'intersection' || plan.source.kind === 'subtractByKey') {
     const keys = await collectKeySet(
       await executeParent(plan.source.right, plan.source.rightPartitionId), signal,
@@ -665,16 +653,12 @@ export async function executeRemotePlan(
       ? filterRows(left, key => keys.has(key), signal)
       : filterRows(left, row => !keys.has(remotePair(row, 'subtractByKey')[0]), signal);
   } else if (plan.source.kind === 'zip') {
-    const [leftValues, rightValues] = await collectParents(plan.source);
-    if (leftValues.length !== rightValues.length) {
-      throw invalidArgument('zip() partition has unequal row counts');
-    }
-    rows = generatedRows(leftValues.length, signal, (index) =>
-      [leftValues[index], rightValues[index]] as const);
+    const { left, right, leftPartitionId, rightPartitionId } = plan.source;
+    rows = zipRows(parentRows(left, leftPartitionId), parentRows(right, rightPartitionId), signal, partitionId);
   } else if (plan.source.kind === 'zipPartitions') {
-    const [leftValues, rightValues] = await collectParents(plan.source);
+    const { left, right, leftPartitionId, rightPartitionId } = plan.source;
     const mapper = createRemoteFunction(plan.source.mapper, resolveBroadcast);
-    rows = callbackRows([arrayRows(leftValues), arrayRows(rightValues)],
+    rows = callbackRows([parentRows(left, leftPartitionId), parentRows(right, rightPartitionId)],
       mapper as PartitionCallback, signal);
   } else {
     if (resolveShuffle === undefined) {
@@ -820,10 +804,10 @@ function remoteOperationRows(
         return emptyRows();
       });
     case 'foreachPartition':
-      return deferredRows(async () => {
-        await mapper!(new RowStream(parent));
-        return emptyRows();
-      });
+      return callbackRows([parent], async rows => {
+        await mapper!(rows);
+        return [];
+      }, signal);
     case 'keys':
       return mapRows(parent, (row) => (row as readonly [unknown, unknown])[0]);
     case 'values':
@@ -873,22 +857,10 @@ function remoteOperationRows(
       });
     }
     case 'takeOrdered': {
-      const compare = (left: unknown, right: unknown): number => {
-        const compared = mapper === undefined
-          ? compareDefaultKeys(left, right)
-          : mapper(left, right) as number;
-        if (typeof compared !== 'number') {
-          throw invalidArgument('Remote takeOrdered comparator must return a number');
-        }
-        return operation.ascending === false ? -compared : compared;
-      };
-      return deferredRows(async () => {
-        const candidates: unknown[] = [];
-        await drainRows(new RowStream(parent), signal, (value) => {
-          addRemoteOrderedCandidate(candidates, value, operation.limit!, compare);
-        });
-        return arrayRows(sortValues(candidates, compare), signal);
-      });
+      const compare = orderedComparator(mapper ?? compareDefaultKeys, operation.ascending !== false);
+      return deferredRows(async () => arrayRows(
+        await orderedPartition(new RowStream(parent), operation.limit!, compare, signal), signal,
+      ));
     }
     case 'combineByKey': {
       const combine = operation.combineByKey;
@@ -969,41 +941,6 @@ async function exactSampleRows(
     left.stratum - right.stratum || left.drawIndex - right.drawIndex,
   );
   return arrayRows(selected.map(({ pair }) => pair), signal);
-}
-
-function addRemoteOrderedCandidate<T>(
-  heap: T[],
-  value: T,
-  limit: number,
-  compare: (left: T, right: T) => number,
-): void {
-  if (heap.length < limit) {
-    heap.push(value);
-    let index = heap.length - 1;
-    while (index > 0) {
-      const parent = Math.floor((index - 1) / 2);
-      if (compare(heap[index] as T, heap[parent] as T) <= 0) break;
-      [heap[parent], heap[index]] = [heap[index] as T, heap[parent] as T];
-      index = parent;
-    }
-    return;
-  }
-
-  if (compare(value, heap[0] as T) >= 0) return;
-  heap[0] = value;
-  let parent = 0;
-  for (;;) {
-    const left = parent * 2 + 1;
-    if (left >= heap.length) return;
-    const right = left + 1;
-    const worse = right < heap.length &&
-        compare(heap[left] as T, heap[right] as T) < 0
-      ? right
-      : left;
-    if (compare(heap[worse] as T, heap[parent] as T) <= 0) return;
-    [heap[parent], heap[worse]] = [heap[worse] as T, heap[parent] as T];
-    parent = worse;
-  }
 }
 
 export function getRemoteBroadcastCaptures(

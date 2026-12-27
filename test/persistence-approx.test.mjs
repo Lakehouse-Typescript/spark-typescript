@@ -81,10 +81,48 @@ for (const remote of [false, true]) {
     const repeated = await pairs.countByKeyApprox(10_000);
     const exact = { mean: 512, confidence: 1, low: 512, high: 512 };
     assert.deepEqual([...await repeated.getFinalValue()], [[{ a: 1 }, exact], [['a', 1], exact]]);
+    const mixed = await context.parallelize([{}, 'o{}', {}, 'o{}', 0, -0, NaN, NaN], 1)
+      .countByValueApprox(10_000);
+    assert.deepEqual([...await mixed.getFinalValue()].map(([key, bound]) => [key, bound.mean]),
+      [[{}, 2], ['o{}', 2], [0, 2], [NaN, 2]]);
     assert.deepEqual((await context.emptyRDD().countApprox(1000)).initialValue,
       { mean: 0, confidence: 1, low: 0, high: 0 });
     await assert.rejects(values.countApprox(-1), /timeout/);
     await assert.rejects(values.countByValueApprox(10, NaN), /confidence/);
+  });
+
+  test(`range counts and indexes use bigint boundaries in ${remote ? 'remote' : 'local'} execution`, async t => {
+    const token = 'range-operations-loopback-test';
+    const worker = remote ? await SparkWorkerServer.start({ authToken: token }) : undefined;
+    const conf = new SparkConf({ master: remote ? 'remote' : 'local[2]' });
+    if (worker) conf.setExecutors([worker.url], token);
+    const context = new SparkContext(conf);
+    t.after(async () => { await context.stop(); await worker?.close(); });
+    const options = { signal: AbortSignal.timeout(5000) };
+    const length = 2n ** 65n + 7n;
+    const huge = context.range(5n, 5n - 3n * length, -3n, 3);
+    assert.equal(await huge.count(options), length);
+    assert.throws(() => huge.checkpoint(), /before an RDD is evaluated/);
+    assert.equal((await (await huge.countApprox(5000, 0.95, options)).getFinalValue()).mean, Number(length));
+    const starts = huge.zipWithIndex().mapPartitions(context.task(async function* (rows) {
+      for await (const row of rows) { yield row; break; }
+    }));
+    const before = worker?.completedTaskCount;
+    assert.deepEqual(await starts.collect(options), [0n, length / 3n, 2n * length / 3n]
+      .map(index => [5n - index * 3n, index]));
+    if (worker) assert.equal(worker.completedTaskCount - before, 3);
+
+    const visits = context.longAccumulator();
+    const mapped = context.range(0, 20, 1, 4)
+      .map(context.task(i => { visits.add(1n); return i; }, { visits }));
+    assert.deepEqual(await mapped.zipWithIndex().take(1), [[0, 0n]]);
+    assert.throws(() => mapped.checkpoint(), /before an RDD is evaluated/);
+    assert.equal(visits.value(), 1n);
+    assert.deepEqual(await context.parallelize([2, 4], 5).zipWithIndex().collect(), [[2, 0n], [4, 1n]]);
+    const filtered = context.range(0, 12, 1, 4).filter(context.task(i => i === 4 || i >= 10));
+    assert.deepEqual(await filtered.zipWithIndex().collect(), [[4, 0n], [10, 1n], [11, 2n]]);
+    assert.equal(await mapped.count(), 20n);
+    assert.equal(visits.value(), 21n);
   });
 }
 

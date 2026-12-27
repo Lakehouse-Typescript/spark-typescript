@@ -52,8 +52,67 @@ for (const remote of [false, true]) {
     assert.deepEqual(await uneven.histogram([0, 1, 2, 100]), [[0, 1, 2, 100], [1n, 2n, 3n]]);
     const tiny = context.parallelize([0, Number.MIN_VALUE, 2 * Number.MIN_VALUE], 2);
     assert.deepEqual((await tiny.histogram(2))[1], [1n, 2n]);
+
+    for (const partitions of [1, 2, 3]) {
+      for (const [input, check] of numericCases()) {
+        check(await context.parallelize(input, partitions).stats());
+      }
+    }
   });
 }
+
+function numericCases() {
+  const max = Number.MAX_VALUE;
+  return [
+    [[0.1, 0.1, 0.1], s => {
+      assert.equal(s.mean(), 0.1);
+      assert.equal(s.variance(), 0);
+    }],
+    [[1e16, 1, -1e16], s => {
+      assert.equal(s.mean(), 1 / 3);
+      assert.equal(s.sum(), 0);
+    }],
+    [[1e16, 1e16 + 2], s => {
+      assert.equal(s.variance(), 1);
+      assert.equal(s.sampleVariance(), 2);
+    }],
+    [[1e16, 1e16 + 2, 1e16 + 4, 1e16 + 6], s => {
+      assert.equal(s.mean(), 1e16 + 4);
+      assert.equal(s.variance(), 5);
+    }],
+    [[1e154, -1e154], s => {
+      assert.equal(s.variance(), 1e308);
+      assert.equal(s.stdev(), 1e154);
+      assert.equal(s.sampleVariance(), Infinity);
+      assert.ok(Math.abs(s.sampleStdev() / 1e154 - Math.SQRT2) < 1e-15);
+    }],
+    [[max, max, -max], s => {
+      assert.ok(Math.abs(s.mean() / (max / 3) - 1) < 1e-15);
+      assert.ok(Math.abs(s.stdev() / max - Math.sqrt(8 / 9)) < 1e-15);
+      assert.equal(s.variance(), Infinity);
+    }],
+    [[max, max, -max, -max, 1], s => assert.equal(s.mean(), 0.2)],
+    [[1, max, max], s => assert.equal(s.mean(), (max / 3) * 2)],
+    [[max, max, 1, -max, -max], s => assert.equal(s.mean(), 0.2)],
+    [[max, max, max, -max, -max, -max], s => assert.equal(s.mean(), 0)],
+    [[0, 2e-200], s => {
+      assert.equal(s.stdev(), 1e-200);
+      assert.equal(s.variance(), 0);
+    }],
+    [[0, Infinity, 2], s => {
+      assert.equal(s.mean(), Infinity);
+      assert.ok(Number.isNaN(s.variance()));
+    }],
+    [[Infinity, -Infinity], s => {
+      assert.ok(Number.isNaN(s.mean()));
+      assert.ok(Number.isNaN(s.stdev()));
+    }],
+  ];
+}
+
+test('StatCounter retains small differences and handles extreme magnitudes', () => {
+  for (const [input, check] of numericCases()) check(new StatCounter(input));
+});
 
 test('statistics remain stable for values with a large offset', () => {
   const stats = new StatCounter([1e12 + 1, 1e12 + 2, 1e12 + 3, 1e12 + 4]);

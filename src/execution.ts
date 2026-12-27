@@ -801,15 +801,22 @@ export function callbackRows<Inputs extends readonly AsyncIterable<any>[], U>(
     running = rows.then(finish, finish);
     return rows;
   });
+  const observe = (step: RowStep<U>): MaybePromise<RowStep<U>> =>
+    step.done ? release().then(() => step) : step;
   return {
-    next: () => output.next(),
+    next() {
+      const step = output.next();
+      return isPromiseLike(step) ? step.then(observe) : observe(step);
+    },
     async return() {
       const stillRunning = running;
-      await output.return?.();
-      // The callback may have stopped before the end of its input. One that
-      // still runs keeps its input until it has finished.
-      if (stillRunning === undefined) await release();
-      else void stillRunning.then(release);
+      try {
+        await output.return?.();
+      } finally {
+        // A pending callback keeps its input until it has finished.
+        if (stillRunning === undefined) await release();
+        else void stillRunning.then(release);
+      }
     },
   };
 }

@@ -1,4 +1,6 @@
 import { invalidArgument } from './errors.js';
+import { sortInterruptibly } from './execution/ranking.js';
+import { taskCheckpoint } from './rows.js';
 
 /** @internal */
 export function seededRandom(seed: number, partitionId: number): () => number {
@@ -40,6 +42,70 @@ export function randomBelow(random: () => number, limit: bigint): bigint {
     }
     if (candidate < limit) return candidate;
   }
+}
+
+/** @internal */
+export async function replacementCounts(
+  total: bigint, count: number, random: () => number, signal: AbortSignal,
+): Promise<Map<bigint, number>> {
+  const copies = new Map<bigint, number>();
+  for (let i = 0; i < count; i++) {
+    const checkpoint = taskCheckpoint(signal, i);
+    if (checkpoint) await checkpoint;
+    const position = randomBelow(random, total);
+    copies.set(position, (copies.get(position) ?? 0) + 1);
+  }
+  return copies;
+}
+
+/** @internal */
+export async function shuffleSample<T>(
+  values: T[], random: () => number, signal: AbortSignal,
+): Promise<T[]> {
+  for (let i = values.length - 1; i > 0; i--) {
+    const checkpoint = taskCheckpoint(signal, i);
+    if (checkpoint) await checkpoint;
+    const target = randomIndex(random, i + 1);
+    [values[i], values[target]] = [values[target]!, values[i]!];
+  }
+  signal.throwIfAborted();
+  return values;
+}
+
+/** Use the same draw and shuffle order as sampling a stream of input rows. */
+export async function samplePositions(
+  total: bigint, withReplacement: boolean, count: number, seed: number, signal: AbortSignal,
+): Promise<bigint[]> {
+  if (total === 0n) return [];
+  const random = seededRandom(seed, 0);
+  const positions: bigint[] = [];
+  if (withReplacement) {
+    const copies = await replacementCounts(total, count, random, signal);
+    const ordered = await sortInterruptibly([...copies.keys()],
+      (a, b) => a < b ? -1 : a > b ? 1 : 0, signal);
+    for (const position of ordered) {
+      const n = copies.get(position)!;
+      for (let i = 0; i < n; i++) {
+        const checkpoint = taskCheckpoint(signal, positions.length);
+        if (checkpoint) await checkpoint;
+        positions.push(position);
+      }
+    }
+  } else {
+    let tick = 0;
+    const limit = BigInt(count);
+    for (let position = 0n; position < total; position++) {
+      const checkpoint = taskCheckpoint(signal, tick++);
+      if (checkpoint) await checkpoint;
+      if (position < limit) {
+        positions.push(position);
+      } else {
+        const target = randomBelow(random, position + 1n);
+        if (target < limit) positions[Number(target)] = position;
+      }
+    }
+  }
+  return shuffleSample(positions, random, signal);
 }
 
 /** @internal */

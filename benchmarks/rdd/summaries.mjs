@@ -42,9 +42,14 @@ try {
       uneven: () => values.histogram([0, 1, 2, 100, 1300, rows]),
       countApprox: async () => (await values.countApprox(60_000)).getFinalValue(),
       mappedSum: () => mapped.sum(),
-      ...(remote ? { count: () => values.count() } : {
-        grouped: async () => (await grouped.countByValueApprox(60_000)).getFinalValue(),
-      }),
+      count: () => values.count(),
+      grouped: async () => (await grouped.countByValueApprox(60_000)).getFinalValue(),
+      rangeTop: () => values.top(25),
+      rangeOrdered: () => values.takeOrdered(2_000),
+      mappedTop: () => mapped.top(25),
+      rangeSample: () => values.takeSample(true, 25, 240),
+      indexedPrefix: () => values.zipWithIndex().take(3),
+      zippedPrefix: () => values.zip(values).take(3),
     });
   }
 

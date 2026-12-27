@@ -5,6 +5,8 @@ The [usage guide](guide.md) contains examples for local and remote execution.
 ## Run pipelines
 
 - [Quick start and RDD operations](guide.md#quickstart)
+- [Ordered and paired rows](guide.md#ordered-and-paired-rows)
+- [Persistence and statistics](guide.md#persistence-and-statistics)
 - [Shared storage](guide.md#shared-storage)
 - [Direct worker reads](guide.md#direct-worker-reads)
 - [Compressed text partitions](guide.md#compressed-text-partitions)

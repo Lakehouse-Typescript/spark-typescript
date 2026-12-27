@@ -265,7 +265,7 @@ test('remote contexts require registered callbacks and coordinate shuffle stages
   );
 });
 
-test('remote zipWithIndex counts partitions and assigns indices on workers', async () => {
+test('remote zipWithIndex counts preceding partitions and assigns indices on workers', async () => {
   await withRemoteContext(async (context, [worker]) => {
     const repeatPartition = context.task(async function* (partitionId) {
       for (let index = 0; index <= partitionId; index += 1) yield partitionId;
@@ -279,7 +279,7 @@ test('remote zipWithIndex counts partitions and assigns indices on workers', asy
       [1, 1n], [1, 2n],
       [2, 3n], [2, 4n], [2, 5n],
     ]);
-    assert.equal(worker.completedTaskCount - startTaskCount, 6);
+    assert.equal(worker.completedTaskCount - startTaskCount, 5);
   }, 1);
 });
 
@@ -569,6 +569,20 @@ test('remote takeSample selects on workers and matches local seeded results', as
       assert.equal(scanned.value(), 20n);
       assert.deepEqual(await context.emptyRDD().takeSample(true, 5, 1), []);
       assert.equal(worker.completedTaskCount - startTaskCount, 24);
+
+      for (const execution of [localContext, context]) {
+        const descending = execution.range(10, -6, -3, 4);
+        assert.deepEqual(await descending.takeSample(false, 9, 12345), [4, -2, 1, -5, 10, 7]);
+        assert.deepEqual(await descending.takeSample(true, 9, 12345), [10, 7, 1, -5, 7, 7, 10, -5, -5]);
+        assert.deepEqual(await execution.range(0, 0).takeSample(false, 1, 1), []);
+        const end = (1n << 70n) + 7n;
+        const huge = execution.range(7n, end, 4n, 2);
+        const sample = await huge.takeSample(true, 10, 12345, { signal: AbortSignal.timeout(5000) });
+        assert.equal(sample.length, 10);
+        assert.ok(sample.every(x => x >= 7n && x < end && (x - 7n) % 4n === 0n));
+        await assert.rejects(execution.range(0, 1_000_000, 1, 2)
+          .takeSample(false, 2, 12, { signal: AbortSignal.timeout(15) }), { name: 'TimeoutError' });
+      }
     } finally {
       await localContext.stop();
     }
@@ -1269,6 +1283,36 @@ test('remote zip and zipPartitions combine matching partitions on workers', asyn
       /unequal row counts/,
     );
   });
+});
+
+test('remote paired operations read just the rows their consumer requests', async () => {
+  await withRemoteContext(async context => {
+    const reads = context.longAccumulator();
+    const closed = context.longAccumulator();
+    const input = context.range(0, 1, 1, 1).mapPartitions(context.task(function* () {
+      try {
+        for (let i = 0; i < 10; i++) {
+          reads.add(1n);
+          yield i;
+        }
+      } finally { closed.add(1n); }
+    }, { reads, closed }));
+    assert.deepEqual(await input.zip(input).take(1), [[0, 0]]);
+    assert.equal(reads.value(), 2n);
+    assert.equal(closed.value(), 2n);
+    const firstLeft = context.task(async left => [(await left.next()).value]);
+    assert.deepEqual(await input.zipPartitions(input, firstLeft).collect(), [0]);
+    assert.equal(reads.value(), 3n);
+    assert.equal(closed.value(), 3n);
+    await input.foreachPartition(context.task(async rows => { await rows.next(); }));
+    assert.equal(reads.value(), 4n);
+    assert.equal(closed.value(), 4n);
+    assert.deepEqual(await input.cartesian(input).take(1), [[0, 0]]);
+    assert.equal(reads.value(), 6n);
+    assert.equal(closed.value(), 6n);
+    assert.deepEqual(await input.cartesian(context.parallelize([], 1)).collect(), []);
+    assert.ok(reads.value() <= 7n);
+  }, 1);
 });
 
 test('remote shuffle blocks are removed after successful and failed actions', async () => {

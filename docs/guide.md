@@ -70,6 +70,35 @@ Local `aggregate()`, `treeAggregate()`, and `aggregateByKey()` copy ordinary
 class instances with their prototypes. Use plain data for state with private
 fields, custom built-in subclasses, remote execution, or disk spilling.
 
+## Ordered and paired rows
+
+Use `takeOrdered(k)` for the smallest values and `top(k)` for the largest.
+Both keep the earliest rows when several values tie at the cutoff. Input
+order follows the partition index, then the row position within the partition.
+A custom comparator returns a finite number, with zero for equal ranks.
+
+```ts
+const scores = spark.parallelize([
+  { name: 'Ada', score: 8 },
+  { name: 'Bo', score: 8 },
+  { name: 'Cal', score: 9 },
+], 2);
+const byScore = spark.task((a: { score: number }, b: { score: number }) => a.score - b.score);
+const leaders = await scores.top(2, byScore);
+console.log(leaders.map(row => row.name)); // ['Cal', 'Ada']
+```
+
+Each task keeps up to `k` candidates. The driver merges each finished
+partition into a single set of up to `k` rows. With the default ordering,
+an uncached range can compute the selected values directly from its start
+and step. `zipWithIndex()` uses known source sizes to assign bigint indexes.
+
+Use `zip()` for inputs with matching partition sizes. Local and remote tasks
+read one pair at a time, so `zip(other).take(1)` can stop at the first pair.
+A full read checks the length of each partition. Use `zipPartitions()` to
+consume each side independently. Spark closes partially read inputs when
+the callback's output ends.
+
 ## Persistence and statistics
 
 Use `cache()` or `persist(StorageLevel.MEMORY_ONLY)` to retain partitions in
@@ -89,8 +118,14 @@ Call `unpersist()` to release partitions and choose another storage level.
 The context also releases its persisted files when it stops. Use
 `getStorageLevel()` to inspect the current level.
 
-Numeric RDDs support `sum()`, `mean()`, `stats()`, variance and standard
-deviation actions, and `histogram()`. Counts use bigint values. Approximate
+Call `stats()` once to get the count, sum, mean, extrema, variance and
+standard deviation in one pass. The mean tracks rounding corrections,
+while `sum()` follows partition addition order. Use `stdev()` directly
+for very large or very small measurements. It takes the square root
+before restoring the original units.
+
+`histogram()` merges each partition's bucket counts as it finishes.
+Counts use bigint values. Approximate
 `countApprox(timeoutMs, confidence)`, `countByValueApprox()`, and
 `countByKeyApprox()` return a `PartialResult` after the timeout or earlier
 when the job finishes. Inspect `initialValue` and `isInitialValueFinal`,
@@ -407,8 +442,11 @@ The default ordering compares `null` and `undefined` first, followed by booleans
 numbers, bigints, strings, dates, symbols, arrays, and objects. Arrays are
 compared element by element. Objects are compared by sorted property names and
 their values. Supply a comparator to choose a different order.
-`takeSample()` counts rows per partition and selects seeded rows on workers, returning
-only the requested sample to the driver.
+`takeSample()` uses the same seeded draws locally and on workers. For an
+uncached range, it computes values from the selected positions. Sampling
+with replacement works directly with the requested number of draws.
+Sampling without replacement visits every position to keep seeds reproducible.
+For transformed inputs, workers return just the selected rows to the driver.
 `PairRDD.lookup()` filters value-equal keys on workers, and `countByValue()` combines
 value-equal values through a worker shuffle.
 Cached and checkpointed remote partitions can feed later worker stages.

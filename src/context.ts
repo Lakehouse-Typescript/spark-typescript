@@ -888,13 +888,13 @@ export class SparkContext {
   }
 
   /** @internal */
-  _runJobWithResults<T, U>(
+  async _runJobWithResults<T, U>(
     rdd: RDD<T>,
     process: (task: TaskContext, values: AsyncIterable<T>) => MaybePromise<U>,
     onResult: (partitionId: number, result: U) => void,
     options: RunJobOptions,
-  ): Promise<U[]> {
-    return this.#trackJob(this.#runJob(rdd, process, undefined, options, true, onResult));
+  ): Promise<void> {
+    await this.#trackJob(this.#runJob(rdd, process, undefined, options, true, onResult));
   }
 
   #trackJob<T>(job: Promise<T>): Promise<T> {
@@ -954,13 +954,14 @@ export class SparkContext {
         tasks: selected.map((partitionId) => ({
           partitionId,
           stageId: plan.resultStageId,
-          run: async (taskContext, evaluation) => process(
-            taskContext,
-            throwOnAbort(
-              rdd.computePartition(partitionId, evaluation),
-              evaluation.signal,
-            ),
-          ),
+          run: async (taskContext, evaluation) => {
+            const rows = throwOnAbort(rdd.computePartition(partitionId, evaluation), evaluation.signal);
+            try {
+              return await process(taskContext, rows);
+            } finally {
+              await rows.release();
+            }
+          },
         })),
       });
       const results = jobMetrics === undefined

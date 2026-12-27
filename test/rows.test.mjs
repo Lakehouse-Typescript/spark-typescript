@@ -262,6 +262,70 @@ test('a cancelled partition callback sees an error instead of the end of its inp
   }
 });
 
+test('partition callbacks release partially read inputs when their output ends', async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  t.after(() => context.stop());
+  let closed = 0;
+  const rows = context.range(0, 1).mapPartitions(function* () {
+    try { yield 1; yield 2; }
+    finally { closed++; }
+  });
+  const first = async values => (await values[Symbol.asyncIterator]().next()).value;
+  assert.deepEqual(await rows.mapPartitions(async input => [await first(input)]).collect(), [1]);
+  assert.equal(closed, 1);
+  assert.deepEqual(await rows.zipPartitions(rows, async (left, right) =>
+    [await first(left), await first(right)]).collect(), [1, 1]);
+  assert.equal(closed, 3);
+  await rows.foreachPartition(first);
+  assert.equal(closed, 4);
+  await assert.rejects(context.runJob(rows, async (_, values) => {
+    await first(values);
+    throw new Error('failed action');
+  }), /failed action/);
+  assert.equal(closed, 5);
+});
+
+test('cartesian streams the first pair and replays the right rows for later groups', async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  t.after(() => context.stop());
+  let reads = 0;
+  let closed = 0;
+  const right = context.range(0, 1).mapPartitions(function* () {
+    try {
+      for (const value of [1, 2]) {
+        reads++;
+        yield value;
+      }
+    } finally { closed++; }
+  });
+  const left = context.parallelize(['a', 'b'], 1);
+  const pairs = left.cartesian(right);
+  assert.deepEqual(await pairs.take(1), [['a', 1]]);
+  assert.equal(reads, 1);
+  assert.equal(closed, 1);
+  assert.deepEqual(await pairs.collect(), [['a', 1], ['a', 2], ['b', 1], ['b', 2]]);
+  assert.equal(reads, 3);
+  assert.equal(closed, 2);
+  assert.deepEqual(await context.emptyRDD(1).cartesian(right).collect(), []);
+  assert.equal(reads, 3);
+});
+
+test('partition inputs close even when the output iterator fails to close', async (t) => {
+  const context = new SparkContext(new SparkConf().setMaster('local[1]'));
+  t.after(() => context.stop());
+  let closed = false;
+  const rows = context.range(0, 1).mapPartitions(function* () {
+    try { yield 1; yield 2; }
+    finally { closed = true; }
+  });
+  const result = rows.mapPartitions(async function* (input) {
+    try { yield (await input.next()).value; }
+    finally { throw new Error('output cleanup'); }
+  });
+  await assert.rejects(result.take(1), /output cleanup/);
+  assert.equal(closed, true);
+});
+
 test('an action does not wait for input that its callback gave up on', { timeout: 5_000 }, async (t) => {
   const context = new SparkContext(new SparkConf().setMaster('local[1]'));
   t.after(() => context.stop());

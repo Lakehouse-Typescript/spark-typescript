@@ -36,7 +36,11 @@ test('remote index and union report malformed executor results', async (t) => {
     .set('spark.task.maxFailures', '1'));
   t.after(() => context.stop());
   const source = context.parallelize([1, 2], 2);
-  await assert.rejects(source.zipWithIndex().collect(), /invalid partition row count/);
+  const filtered = source.filter(context.task(() => true));
+  await assert.rejects(filtered.zipWithIndex().collect(), /invalid partition row count/);
+  await assert.rejects(filtered.count(), /invalid partition row count/);
+  await assert.rejects(filtered.countApprox(5000), /invalid partition row count/);
+  await assert.rejects(filtered.takeSample(false, 1), /invalid partition row count/);
   const missing = context.parallelize([1], 1);
   missing._remotePlanFor = async () => undefined;
   await assert.rejects(context.union([missing]).collect(), /Remote union input has no worker plan/);
@@ -59,4 +63,30 @@ test('remote shuffle rejects invalid round-robin row counts', async (t) => {
     .set('spark.task.maxFailures', '1'));
   t.after(() => context.stop());
   await assert.rejects(context.parallelize([1], 1).repartition(2).collect(), /invalid shuffle row count/);
+});
+
+test('summary actions require one valid result from each partition', async (t) => {
+  let result;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => options.method === 'DELETE'
+    ? new Response(null, { status: 204 })
+    : new Response(serialize({ ok: true, result }), {
+      headers: { 'content-type': 'application/vnd.spark-typescript.task' },
+    }));
+  const context = new SparkContext(new SparkConf().setMaster('remote')
+    .setExecutors(['http://127.0.0.1:12345'], 'local-summary-test-token')
+    .set('spark.task.maxFailures', '1'));
+  t.after(() => context.stop());
+  const values = context.parallelize([1], 1);
+  for (result of [[], [1n, 2n], ['1'], [-1n]]) {
+    await assert.rejects(values.count(), { code: 'TASK_FAILED' });
+    await assert.rejects(values.stats(), { code: 'TASK_FAILED' });
+    await assert.rejects(values.sum(), { code: 'TASK_FAILED' });
+    await assert.rejects(values.histogram(2), { code: 'TASK_FAILED' });
+  }
+  for (result of [[], [[1n, 2n]], [[-1n]], [[1]]]) {
+    await assert.rejects(values.histogram([0, 10]), { code: 'TASK_FAILED' });
+  }
+  for (result of [[1n], [[[1, 0n]]], [[[1, 2]]]]) {
+    await assert.rejects(values.countByValueApprox(5000), { code: 'TASK_FAILED' });
+  }
 });

@@ -41,6 +41,7 @@ export async function runTasks<T>(options: {
   readonly scheduler?: TaskScheduler;
   readonly tasks: readonly PartitionTask<T>[];
   readonly signal?: AbortSignal;
+  /** Consume successful results as they arrive and release them immediately. */
   readonly onResult?: (partitionId: number, result: T) => void;
 }): Promise<T[]> {
   const controller = new AbortController();
@@ -64,7 +65,7 @@ export async function runTasks<T>(options: {
       onTaskFailure: (error) => controller.abort(error),
     },
   );
-  const results = new Array<T>(options.tasks.length);
+  const results = options.onResult ? [] : new Array<T>(options.tasks.length);
   let nextTask = 0;
   let firstError: unknown;
   let failed = false;
@@ -84,8 +85,8 @@ export async function runTasks<T>(options: {
           signal: controller.signal,
           evaluation,
         });
-        results[taskIndex] = result;
-        options.onResult?.(task.partitionId, result);
+        if (options.onResult) options.onResult(task.partitionId, result);
+        else results[taskIndex] = result;
       } catch (error) {
         if (!failed) firstError = error;
         failed = true;

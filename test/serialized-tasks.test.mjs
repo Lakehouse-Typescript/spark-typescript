@@ -31,7 +31,8 @@ test('registered partition callbacks match remote actions', async (t) => {
   t.after(async () => { await context.stop(); await worker.close(); });
   const source = context.parallelize([3, 1, 2, 4], 2);
   let start = context.tasks.length;
-  const indexed = source.zipWithIndex();
+  const indexed = source.filter(context.task(() => true)).zipWithIndex();
+  assert.deepEqual(await indexed.collect(), [[3, 0n], [1, 1n], [2, 2n], [4, 3n]]);
   const countRows = context.tasks.slice(start).find(({ captures }) => captures?.summarize).fn;
   assert.deepEqual(await inTask(() => countRows(values(3, 1))), [2n]);
   assert.deepEqual(await inTask((task) => {
@@ -39,8 +40,6 @@ test('registered partition callbacks match remote actions', async (t) => {
     Object.defineProperty(task, '_drainRows', { value: undefined });
     return countRows(values(3, 1));
   }), [2n]);
-  assert.deepEqual(await indexed.collect(), [[3, 0n], [1, 1n], [2, 2n], [4, 3n]]);
-
   start = context.tasks.length;
   assert.equal(await source.count(), 4n);
   const count = context.tasks.slice(start).find(({ captures }) => captures?.summarize).fn;
