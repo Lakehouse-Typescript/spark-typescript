@@ -550,6 +550,17 @@ npm run test:connectors -- /path/to/spark-sql.tgz /path/to/delta-typescript.tgz 
 The check packs Spark, installs all four packages in a temporary project,
 type-checks the public reader APIs and exercises local and remote reads.
 
+### Check a spill during aggregation
+
+Set a small memory limit for `combineByKey` and follow the map-side combiners
+through a spill. The tests verify partitioned reads and removal of temporary
+files after collection.
+
+```sh
+npm run build
+node --test test/combine-spill.test.mjs
+```
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
