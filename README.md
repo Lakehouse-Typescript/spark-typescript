@@ -14,7 +14,8 @@ npm install spark-typescript
 
 Save this as `example.mts` and run `node --experimental-strip-types example.mts`.
 It counts words across three partitions. The counts are `one: 1`, `two: 2`,
-and `three: 3` in any order.
+and `three: 3` in any order. Filtering empty strings before `mapToPair`
+keeps blank lines and leading whitespace out of the word counts.
 
 ```ts
 import { SparkConf, SparkContext } from "spark-typescript";
@@ -25,8 +26,8 @@ const spark = new SparkContext(
 
 try {
   const counts = await spark
-    .parallelize(["one two", "two three", "three three"], 3)
-    .flatMap((line) => line.split(/\s+/))
+    .parallelize(["one two", "  two three", "", "three three"], 3)
+    .flatMap((line) => line.split(/\s+/).filter(Boolean))
     .mapToPair<string, number>((word) => [word, 1])
     .reduceByKey((left, right) => left + right)
     .collect();
