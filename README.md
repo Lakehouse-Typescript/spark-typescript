@@ -12,10 +12,9 @@ Node.js 22.15.0+ · [`spark-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 npm install spark-typescript
 ```
 
-Create a local context and count words across three partitions:
-
 Save this as `example.mts` and run `node --experimental-strip-types example.mts`.
-The counts are `one: 1`, `two: 2`, and `three: 3` in any order.
+It counts words across three partitions. The counts are `one: 1`, `two: 2`,
+and `three: 3` in any order.
 
 ```ts
 import { SparkConf, SparkContext } from "spark-typescript";
@@ -36,6 +35,11 @@ try {
   await spark.stop();
 }
 ```
+
+The transformations build a plan. Calling `collect()` runs it and brings
+the result to the driver. Reducing by key first means the driver receives
+one count per distinct word. Use `take(10)` in place of `collect()` to
+inspect a small sample when there are many keys.
 
 The [guide](docs/guide.md) covers remote workers, SQL and DataFrames, and
 server-backed sessions. See the [documentation index](docs/index.md) for
