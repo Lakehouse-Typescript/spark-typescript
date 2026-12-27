@@ -30,6 +30,20 @@ for (const remote of [false, true]) {
     assert.deepEqual(await values.histogram(3), [[1, 2, 3, 4], [1n, 1n, 2n]]);
     assert.deepEqual(await values.histogram([0, 2, 4]), [[0, 2, 4], [1n, 3n]]);
     assert.deepEqual(await context.parallelize([2, 2], 2).histogram(5), [[2, 2], [2n]]);
+    const descending = context.range(10, -6, -3, 4);
+    const scanned = context.parallelize([10, 7, 4, 1, -2, -5], 4);
+    for (const buckets of [4, [-Infinity, -2, 0.5, 4, Infinity], [-2.5, 1, 7], [1.5, 3.5]]) {
+      assert.deepEqual(await descending.histogram(buckets), await scanned.histogram(buckets));
+    }
+    const limit = Number.MAX_SAFE_INTEGER;
+    const wide = context.range(-limit, limit, 1, 2);
+    const edges = [-Infinity, 1, limit - 1];
+    assert.deepEqual(await wide.histogram(edges, { signal: AbortSignal.timeout(5000) }),
+      [edges, [BigInt(limit) + 1n, BigInt(limit) - 1n]]);
+    assert.deepEqual(await wide.histogram(1, { signal: AbortSignal.timeout(5000) }),
+      [[-limit, limit - 1], [2n * BigInt(limit)]]);
+    await assert.rejects(wide.histogram(2, { signal: AbortSignal.abort() }), { name: 'AbortError' });
+
     const narrow = await context.parallelize([1, 1 + Number.EPSILON], 2).histogram(4);
     assert.equal(narrow[1].reduce((sum, count) => sum + count, 0n), 2n);
     assert(Number.isNaN((await context.parallelize([NaN], 1).stats()).variance()));
@@ -60,6 +74,22 @@ for (const remote of [false, true]) {
     }
   });
 }
+
+test('range histograms preserve empty, constant and rounded buckets', async (t) => {
+  const context = new SparkContext(new SparkConf({ master: 'local[2]' }));
+  t.after(() => context.stop());
+  const empty = context.range(1, 1);
+  assert.deepEqual(await empty.histogram(2), [[], []]);
+  assert.deepEqual(await empty.histogram([0, 1, 2]), [[0, 1, 2], [0n, 0n]]);
+  assert.deepEqual(await context.range(3, 4).histogram(5), [[3, 3], [1n]]);
+  const max = Number.MAX_SAFE_INTEGER;
+  const narrow = context.range(max - 2, max);
+  assert.deepEqual(await narrow.histogram(8), await context.parallelize([max - 2, max - 1]).histogram(8));
+  await assert.rejects(narrow.histogram([1, 1]), /strictly increasing/);
+  await assert.rejects(context.range(0n, 2n).histogram(2), /number values/);
+  const mapped = context.range(0, 4).map(value => 2 * value);
+  assert.deepEqual(await mapped.histogram([0, 2, 6]), [[0, 2, 6], [1n, 3n]]);
+});
 
 function numericCases() {
   const max = Number.MAX_VALUE;

@@ -32,6 +32,7 @@ import {
   repeatedRows,
   rowsOf,
   RowStream,
+  taskCheckpoint,
   type MaybePromise,
   type PartitionVisitor,
   type RowIterator,
@@ -1324,11 +1325,36 @@ export class RDD<T> {
     buckets: number | readonly number[],
     options: { readonly signal?: AbortSignal } = {},
   ): Promise<readonly [readonly number[], readonly bigint[]]> {
-    let bounds: readonly number[];
     if (typeof buckets === 'number') {
       if (!Number.isSafeInteger(buckets) || buckets < 1 || buckets > 1_000_000) {
         throw invalidArgument('histogram() bucket count must be between 1 and 1000000');
       }
+    } else {
+      buckets = [...buckets];
+      validateHistogramBounds(buckets, false);
+    }
+
+    const range = this.#rangeSource();
+    if (range && !range.outputBigInt) {
+      // Run the normal count job for cancellation, tracking and worker execution.
+      const total = await this.count(options);
+      const signal = this.context._outputSignal(options.signal);
+      signal.throwIfAborted();
+      if (total === 0n) {
+        return typeof buckets === 'number' ? [[], []] : [buckets, Array<bigint>(buckets.length - 1).fill(0n)];
+      }
+      const last = range.start + (total - 1n) * range.step;
+      const min = range.step > 0n ? range.start : last;
+      const max = range.step > 0n ? last : range.start;
+      const step = range.step > 0n ? range.step : -range.step;
+      if (typeof buckets === 'number' && total === 1n) return [[Number(min), Number(max)], [total]];
+      const bounds = typeof buckets === 'number'
+        ? histogramBounds(Number(min), Number(max), buckets) : buckets;
+      return [bounds, await rangeBucketCounts(bounds, min, step, total, signal)];
+    }
+
+    let bounds: readonly number[];
+    if (typeof buckets === 'number') {
       // Automatic bounds only need extrema and a count for constant inputs.
       const partials = await this.#summarizePartitions(async visit => {
         let min = Infinity;
@@ -1359,19 +1385,9 @@ export class RDD<T> {
         throw invalidArgument('histogram() requires finite values to calculate bucket bounds');
       }
       if (min === max) return [[min, max], [total]];
-      const span = max - min;
-      bounds = Array.from({ length: buckets + 1 }, (_, index) =>
-        index === buckets ? max
-          : Number.isFinite(span * buckets) ? min + index * span / buckets
-            : min * (1 - index / buckets) + max * (index / buckets));
+      bounds = histogramBounds(min, max, buckets);
     } else {
-      bounds = [...buckets];
-    }
-    const generated = typeof buckets === 'number';
-    if (bounds.length < 2 || bounds.some((bound, index) =>
-      typeof bound !== 'number' || Number.isNaN(bound) ||
-      (index > 0 && (generated ? bound < bounds[index - 1]! : bound <= bounds[index - 1]!)))) {
-      throw invalidArgument('histogram() bounds must be numbers and strictly increasing');
+      bounds = buckets;
     }
     const countBuckets = this.#summarizePartitions(async (visit) => {
       const last = bounds.length - 1;
@@ -2254,6 +2270,50 @@ export function createRemotePairInputPlanProvider(
 
 function failedStream<T>(error: unknown): RowStream<T> {
   return new RowStream<T>({ next() { throw error; } });
+}
+
+function validateHistogramBounds(bounds: readonly number[], generated: boolean): void {
+  if (bounds.length < 2 || bounds.some((bound, index) =>
+    typeof bound !== 'number' || Number.isNaN(bound) ||
+    (index > 0 && (generated ? bound < bounds[index - 1]! : bound <= bounds[index - 1]!)))) {
+    throw invalidArgument('histogram() bounds must be numbers and strictly increasing');
+  }
+}
+
+function histogramBounds(min: number, max: number, buckets: number): number[] {
+  const span = max - min;
+  const bounds = Array.from({ length: buckets + 1 }, (_, index) =>
+    index === buckets ? max
+      : Number.isFinite(span * buckets) ? min + index * span / buckets
+        : min * (1 - index / buckets) + max * (index / buckets));
+  validateHistogramBounds(bounds, true);
+  return bounds;
+}
+
+async function rangeBucketCounts(
+  bounds: readonly number[], min: bigint, step: bigint, total: bigint, signal: AbortSignal,
+): Promise<bigint[]> {
+  // Count positions below each edge. Round before subtracting so even a
+  // distance wider than Number.MAX_SAFE_INTEGER stays exact.
+  function prefix(edge: number, inclusive: boolean): bigint {
+    if (edge === -Infinity) return 0n;
+    if (edge === Infinity) return total;
+    const limit = inclusive ? BigInt(Math.floor(edge)) + 1n : BigInt(Math.ceil(edge));
+    if (limit <= min) return 0n;
+    const count = (limit - min + step - 1n) / step;
+    return count < total ? count : total;
+  }
+
+  const counts: bigint[] = [];
+  let previous = prefix(bounds[0]!, false);
+  for (let i = 1; i < bounds.length; i++) {
+    const checkpoint = taskCheckpoint(signal, i - 1);
+    if (checkpoint) await checkpoint;
+    const next = prefix(bounds[i]!, i === bounds.length - 1);
+    counts.push(next - previous);
+    previous = next;
+  }
+  return counts;
 }
 
 async function readSummary<T>(rows: AsyncIterable<T>): Promise<T> {

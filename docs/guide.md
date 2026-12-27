@@ -124,8 +124,12 @@ while `sum()` follows partition addition order. Use `stdev()` directly
 for very large or very small measurements. It takes the square root
 before restoring the original units.
 
-`histogram()` merges each partition's bucket counts as it finishes.
-Counts use bigint values. Approximate
+`histogram()` returns bigint counts. For a plain, uncached number range,
+it computes the counts from the range step and bucket edges without
+scanning the rows. For other inputs, it merges each partition's bucket
+counts as it finishes.
+
+Approximate
 `countApprox(timeoutMs, confidence)`, `countByValueApprox()`, and
 `countByKeyApprox()` return a `PartialResult` after the timeout or earlier
 when the job finishes. Inspect `initialValue` and `isInitialValueFinal`,
