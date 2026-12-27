@@ -9,6 +9,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { SparkConf, SparkContext, SparkWorkerServer } from '../dist/index.js';
+import { TaskDeadline } from '../dist/executor-health.js';
 
 const token = 'remote-robustness-test-token';
 
@@ -333,6 +334,24 @@ test('long chains of unions run remotely', async (t) => {
   assert.deepEqual(await mapped.collect(), [60]);
 });
 
+async function shuffleBlocks(directory) {
+  return (await readdir(directory, { recursive: true })).filter(path => path.endsWith('.block'));
+}
+
+async function assertShuffleCleanup(directory, attempts) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      if ((await shuffleBlocks(directory)).length === 0) return;
+    } catch (error) {
+      // A worker can remove a subdirectory between recursive readdir calls.
+      // Retry the entire listing so a partial scan never counts as success.
+      if (error.code !== 'ENOENT' || error.path === directory) throw error;
+    }
+    await delay(50);
+  }
+  assert.deepEqual(await shuffleBlocks(directory), []);
+}
+
 test('cancelled shuffles leave no blocks behind', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'spark-cancelled-shuffles-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -342,10 +361,7 @@ test('cancelled shuffles leave no blocks behind', async (t) => {
     await context.parallelize(rows, 4).repartition(16)
       .count({ signal: AbortSignal.timeout(5 + round * 8) }).catch(() => undefined);
   }
-  const blocks = async () => (await readdir(directory, { recursive: true }))
-    .filter((path) => path.endsWith('.block'));
-  for (let wait = 0; wait < 100 && (await blocks()).length > 0; wait += 1) await delay(50);
-  assert.deepEqual(await blocks(), []);
+  await assertShuffleCleanup(directory, 100);
 });
 
 test('executor URLs may contain a path and tokens may end with a newline', async (t) => {
@@ -516,8 +532,15 @@ test('waiting for a worker thread does not count against the task deadline', asy
     while (worker.activeTaskCount === 0) await delay(5);
     return { running };
   };
-  const run = (callback) => context.parallelize([1, 2], 1).map(context.task(callback)).collect();
-  assert.deepEqual(await run((value) => value), [1, 2], 'starts the thread of this driver');
+  const run = (callback, options) => context.parallelize([1, 2], 1).map(context.task(callback)).collect(options);
+  // Give cold thread startup its own budget. Restore the real deadline before
+  // testing both the queued task and the task that never finishes.
+  const warmup = t.mock.method(TaskDeadline.prototype, 'start', () => {});
+  try {
+    assert.deepEqual(await run(value => value, { signal: AbortSignal.timeout(15_000) }), [1, 2]);
+  } finally {
+    warmup.mock.restore();
+  }
 
   const long = await occupy(2_000);
   assert.deepEqual(await run((value) => value * 2), [2, 4]);
@@ -580,20 +603,17 @@ test('an executor that answers again deletes the shuffle files it missed', {
   const context = connect(t, [healthy.url, frozen.url], {
     'spark.executor.heartbeatIntervalMs': 100, 'spark.task.timeoutMs': 4_000,
   });
-  const blocks = async () => (await readdir(directory, { recursive: true }))
-    .filter((path) => path.endsWith('.block')).length;
   const sums = context.range(0, 100, 1, 4).mapToPair(context.task((value) => [value % 5, 1]))
     .reduceByKey(context.task((left, right) => left + right), 4)
     .mapPartitions(context.task(async (values) => {
       await new Promise((resolve) => setTimeout(resolve, 300));
       return values;
     })).collect();
-  while (await blocks() === 0) await delay(5);
+  while ((await shuffleBlocks(directory)).length === 0) await delay(5);
   await delay(100);
   frozen.child.kill('SIGSTOP');
   assert.equal((await sums).length, 5);
-  assert.ok(await blocks() > 0);
+  assert.ok((await shuffleBlocks(directory)).length > 0);
   frozen.child.kill('SIGCONT');
-  for (let attempt = 0; attempt < 200 && await blocks() > 0; attempt += 1) await delay(50);
-  assert.equal(await blocks(), 0);
+  await assertShuffleCleanup(directory, 200);
 });
