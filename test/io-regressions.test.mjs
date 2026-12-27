@@ -277,12 +277,14 @@ test('changing the result of an action does not change cached rows', async (t) =
   for (const level of [StorageLevel.MEMORY_ONLY, StorageLevel.MEMORY_AND_DISK]) {
     const cached = context.parallelize([3, 1, 2], 2).map((x) => ({ x })).persist(level);
     const byX = (left, right) => left.x - right.x;
+    const approximate = await cached.countByValueApprox(1000);
     const results = [
       ...await cached.collect(), ...(await cached.collectPartitions()).flat(),
       ...await cached.filter(() => true).collect(), ...await cached.take(3), await cached.first(),
       ...await cached.takeOrdered(3, byX), await cached.max(byX), await cached.reduce((left) => left),
       ...await cached.takeSample(false, 3, 1), ...await Array.fromAsync(cached.toLocalIterator()),
       ...(await cached.countByValue()).keys(), await cached.fold(null, (left, right) => left ?? right),
+      ...(await approximate.getFinalValue()).keys(),
       await cached.treeReduce((left) => left),
       await cached.treeAggregate(null, (left, right) => left ?? right, (left, right) => left ?? right),
     ];

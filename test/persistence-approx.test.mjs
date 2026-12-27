@@ -54,7 +54,8 @@ for (const remote of [false, true]) {
 
   test(`approximate counts finish exactly in ${remote ? 'remote' : 'local'} execution`, async (t) => {
     const token = 'approximate-test-token-0123456789';
-    const worker = remote ? await SparkWorkerServer.start({ authToken: token }) : undefined;
+    const worker = remote
+      ? await SparkWorkerServer.start({ authToken: token, maxResponseBytes: 8192 }) : undefined;
     const conf = new SparkConf({ master: remote ? 'remote' : 'local[3]' });
     if (worker) conf.setExecutors([worker.url], token);
     const context = new SparkContext(conf);
@@ -74,6 +75,12 @@ for (const remote of [false, true]) {
       .countByKeyApprox(10_000);
     assert.deepEqual([...await byKey.getFinalValue()].map(([key, bound]) => [key, bound.mean]).toSorted(),
       [['a', 2], ['b', 1]]);
+    // A count per row exceeds 8 KiB. Grouping on the worker leaves two counts.
+    const pairs = context.range(0, 1024, 1, 1)
+      .mapToPair(context.task(i => [i % 2 ? ['a', 1] : { a: 1 }, i]));
+    const repeated = await pairs.countByKeyApprox(10_000);
+    const exact = { mean: 512, confidence: 1, low: 512, high: 512 };
+    assert.deepEqual([...await repeated.getFinalValue()], [[{ a: 1 }, exact], [['a', 1], exact]]);
     assert.deepEqual((await context.emptyRDD().countApprox(1000)).initialValue,
       { mean: 0, confidence: 1, low: 0, high: 0 });
     await assert.rejects(values.countApprox(-1), /timeout/);
@@ -93,12 +100,14 @@ test('approximate results return before a slow partition and finish after it', a
   assert.equal(partial.isInitialValueFinal, false);
   assert.equal(partial.initialValue.mean, 2);
   assert(partial.initialValue.low <= 2 && partial.initialValue.high >= 2);
-  const grouped = await values.countByValueApprox(50);
+  const grouped = await values.map(id => ({ id })).countByValueApprox(50);
   assert.equal(grouped.isInitialValueFinal, false);
-  assert.deepEqual([...grouped.initialValue.keys()], ['a']);
+  const keys = [...grouped.initialValue.keys()];
+  assert.deepEqual(keys, [{ id: 'a' }]);
+  keys[0].id = 'changed';
   release.resolve();
   assert.deepEqual(await partial.getFinalValue(), { mean: 2, confidence: 1, low: 2, high: 2 });
-  assert.deepEqual([...await grouped.getFinalValue()].map(([key, bound]) => [key, bound.mean]).toSorted(),
+  assert.deepEqual([...await grouped.getFinalValue()].map(([key, bound]) => [key.id, bound.mean]).toSorted(),
     [['a', 1], ['b', 1]]);
 });
 

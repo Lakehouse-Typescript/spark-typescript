@@ -1241,8 +1241,14 @@ export class RDD<T> {
         for (const [value, count] of groups) counts.set(value, (counts.get(value) ?? 0n) + count);
       },
       options,
-    ), () => new Map(Array.from(counts, ([value, count]) =>
-      [value, boundedCount(count, completed, this.numPartitions, confidence)] as const)));
+    ), (complete) => {
+      // An early result must not expose keys still used by the running job.
+      const copyKeys = !complete || this.#readsCache();
+      return new Map(Array.from(counts, ([value, count]) => [
+        copyKeys ? copyCachedRow(value) : value,
+        boundedCount(count, completed, this.numPartitions, confidence),
+      ] as const));
+    });
   }
 
   /** Summarizes numeric values in one pass over the partitions. */

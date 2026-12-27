@@ -1,8 +1,31 @@
 /**
  * Encodes supported keys by value. Strings and numbers use their values so
  * their representation is independent of the JavaScript engine's storage.
+ * Keep helpers inside this function. Approximate counts send its source to workers.
  */
 export function structuralKey(value: unknown): string | undefined {
+  /** Encodes a short array of strings, numbers and other primitives directly. */
+  function encodeTuple(value: unknown): string | undefined {
+    if (!Array.isArray(value) || value.length > 16) return undefined;
+    const { length } = value;
+    // Holes and named properties need the general encoding.
+    if (Object.keys(value).length !== length) return undefined;
+    let encoded = `a${length}:[`;
+    for (let index = 0; index < length; index += 1) {
+      const property = Object.getOwnPropertyDescriptor(value, index);
+      if (property === undefined || property.get !== undefined || property.set !== undefined) {
+        return undefined;
+      }
+      const item: unknown = property.value;
+      if (typeof item === 'string') encoded += `s${item.length}:${item}`;
+      else if (typeof item === 'number') encoded += `n${item};`;
+      else if (typeof item === 'bigint') encoded += `i${item};`;
+      else if (item === null || item === undefined || typeof item === 'boolean') encoded += `${item};`;
+      else return undefined;
+    }
+    return `${encoded}]{}`;
+  }
+
   const ancestors = new Map<object, number>();
   const encode = (item: unknown): string => {
     if (item === null) return 'null;';
@@ -80,28 +103,6 @@ export function structuralKey(value: unknown): string | undefined {
     // Opaque values retain identity semantics in local keyed operations.
     return undefined;
   }
-}
-
-/** Encodes a short array of strings, numbers and other primitives directly. */
-function encodeTuple(value: unknown): string | undefined {
-  if (!Array.isArray(value) || value.length > 16) return undefined;
-  const { length } = value;
-  // Holes and named properties need the general encoding.
-  if (Object.keys(value).length !== length) return undefined;
-  let encoded = `a${length}:[`;
-  for (let index = 0; index < length; index += 1) {
-    const property = Object.getOwnPropertyDescriptor(value, index);
-    if (property === undefined || property.get !== undefined || property.set !== undefined) {
-      return undefined;
-    }
-    const item: unknown = property.value;
-    if (typeof item === 'string') encoded += `s${item.length}:${item}`;
-    else if (typeof item === 'number') encoded += `n${item};`;
-    else if (typeof item === 'bigint') encoded += `i${item};`;
-    else if (item === null || item === undefined || typeof item === 'boolean') encoded += `${item};`;
-    else return undefined;
-  }
-  return `${encoded}]{}`;
 }
 
 export function hashStructuralKey(key: string): number {
