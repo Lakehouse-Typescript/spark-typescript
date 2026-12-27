@@ -55,8 +55,11 @@ export interface StatisticsKernel<State, Args extends number[]> {
   finish(state: State): number | null;
 }
 
+// Accumulate offsets from the first observation. The mean of adjacent
+// doubles may round to an endpoint even when their difference is exact.
 interface Moments {
   count: number;
+  origin: number;
   mean: number;
   m2: number;
   m3: number;
@@ -66,10 +69,11 @@ interface Moments {
 export function univariateKernel(name: UnivariateAggregate): StatisticsKernel<Moments, [number]> {
   const highMoments = name === 'kurtosis' || name === 'skewness';
   return {
-    create: () => ({ count: 0, mean: 0, m2: 0, m3: 0, m4: 0 }),
+    create: () => ({ count: 0, origin: 0, mean: 0, m2: 0, m3: 0, m4: 0 }),
     add(state, value) {
       const count = ++state.count;
-      const delta = value - state.mean;
+      if (count === 1) state.origin = value;
+      const delta = (value - state.origin) - state.mean;
       const share = delta / count;
       const correction = (count - 1) * share * delta;
       if (highMoments) {
@@ -92,13 +96,14 @@ export function univariateKernel(name: UnivariateAggregate): StatisticsKernel<Mo
       const a = left.count,
         b = right.count,
         count = a + b;
-      const delta = right.mean - left.mean;
+      const origin = left.origin;
+      const delta = (right.origin - origin) + (right.mean - left.mean);
       const share = delta / count;
       const correction = a * b * share * delta;
       const m2 = left.m2 + right.m2 + correction;
       const mean = left.mean + share * b;
       if (!highMoments) {
-        return { count, mean, m2, m3: 0, m4: 0 };
+        return { count, origin, mean, m2, m3: 0, m4: 0 };
       }
       // Parallel central moments use the distance between the two means.
       const m3 =
@@ -112,7 +117,7 @@ export function univariateKernel(name: UnivariateAggregate): StatisticsKernel<Mo
         correction * share * share * (a * a - a * b + b * b) +
         6 * share * share * (a * a * right.m2 + b * b * left.m2) +
         4 * share * (a * right.m3 - b * left.m3);
-      return { count, mean, m2, m3, m4 };
+      return { count, origin, mean, m2, m3, m4 };
     },
     finish({ count, m2, m3, m4 }) {
       if (!count) {
@@ -140,6 +145,10 @@ export function univariateKernel(name: UnivariateAggregate): StatisticsKernel<Mo
 
 interface PairMoments {
   count: number;
+  originX: number;
+  originY: number;
+  scaleX: number;
+  scaleY: number;
   meanX: number;
   meanY: number;
   xx: number;
@@ -147,18 +156,63 @@ interface PairMoments {
   xy: number;
 }
 
+// Correlation and R² are invariant to independent positive changes of units.
+// Keep ordinary inputs in their original units and rescale extreme columns
+// by powers of two before even a single squared difference can overflow.
+function columnScale(value: number, scale: number): number {
+  const magnitude = Math.abs(value);
+  if (magnitude <= scale * 2 ** 400 || !Number.isFinite(magnitude)) return scale;
+  if (magnitude >= 2 ** -400 && magnitude <= 2 ** 400) return 1;
+  return 2 ** Math.min(1023, Math.floor(Math.log2(magnitude)));
+}
+
+function rescalePair(state: PairMoments, scaleX: number, scaleY: number): void {
+  // Zero scale means the column has only seen zeros.
+  const x = state.scaleX ? state.scaleX / scaleX : 1;
+  const y = state.scaleY ? state.scaleY / scaleY : 1;
+  state.originX *= x;
+  state.originY *= y;
+  state.meanX *= x;
+  state.meanY *= y;
+  state.xx *= x * x;
+  state.yy *= y * y;
+  state.xy *= x * y;
+  state.scaleX = scaleX;
+  state.scaleY = scaleY;
+}
+
 export function bivariateKernel(
   name: BivariateAggregate,
   onZeroVariance: () => number | null,
 ): StatisticsKernel<PairMoments, [number, number]> {
+  const dimensionless = name === 'corr' || name === 'regr_r2';
   return {
-    create: () => ({ count: 0, meanX: 0, meanY: 0, xx: 0, yy: 0, xy: 0 }),
+    create: () => ({
+      count: 0, originX: 0, originY: 0, scaleX: 0, scaleY: 0,
+      meanX: 0, meanY: 0, xx: 0, yy: 0, xy: 0,
+    }),
     add(state, y, x) {
+      // Most columns stay in their original units. Avoid two divisions per row.
+      if (dimensionless && (state.scaleX !== 1 || state.scaleY !== 1 ||
+          Math.abs(x) > 2 ** 400 || Math.abs(y) > 2 ** 400)) {
+        const scaleX = columnScale(x, state.scaleX);
+        const scaleY = columnScale(y, state.scaleY);
+        if (scaleX !== state.scaleX || scaleY !== state.scaleY) rescalePair(state, scaleX, scaleY);
+        x /= scaleX || 1;
+        y /= scaleY || 1;
+      }
       const count = ++state.count;
+      if (count === 1) {
+        state.originX = Number.isFinite(x) ? x : 0;
+        state.originY = Number.isFinite(y) ? y : 0;
+      }
+      x -= state.originX;
+      y -= state.originY;
       const dx = x - state.meanX,
         dy = y - state.meanY;
-      state.meanX += dx / count;
-      state.meanY += dy / count;
+      const share = 1 / count;
+      state.meanX += dx * share;
+      state.meanY += dy * share;
       state.xx += dx * (x - state.meanX);
       state.yy += dy * (y - state.meanY);
       state.xy += dx * (y - state.meanY);
@@ -170,13 +224,25 @@ export function bivariateKernel(
       if (!right.count) {
         return left;
       }
+      if (left.scaleX !== right.scaleX || left.scaleY !== right.scaleY) {
+        const scaleX = Math.max(left.scaleX, right.scaleX);
+        const scaleY = Math.max(left.scaleY, right.scaleY);
+        left = { ...left };
+        right = { ...right };
+        rescalePair(left, scaleX, scaleY);
+        rescalePair(right, scaleX, scaleY);
+      }
       const count = left.count + right.count;
-      const dx = right.meanX - left.meanX,
-        dy = right.meanY - left.meanY;
+      const dx = (right.originX - left.originX) + (right.meanX - left.meanX),
+        dy = (right.originY - left.originY) + (right.meanY - left.meanY);
       const rightShare = right.count / count;
       const weight = left.count * rightShare;
       return {
         count,
+        originX: left.originX,
+        originY: left.originY,
+        scaleX: left.scaleX,
+        scaleY: left.scaleY,
         meanX: left.meanX + dx * rightShare,
         meanY: left.meanY + dy * rightShare,
         xx: left.xx + right.xx + weight * dx * dx,
@@ -184,7 +250,7 @@ export function bivariateKernel(
         xy: left.xy + right.xy + weight * dx * dy,
       };
     },
-    finish({ count, meanX, meanY, xx, xy, yy }) {
+    finish({ count, originX, originY, meanX, meanY, xx, xy, yy }) {
       if (!count) {
         return null;
       }
@@ -207,9 +273,9 @@ export function bivariateKernel(
             : xy / Math.sqrt(xx) / Math.sqrt(yy);
         }
         case 'regr_avgx':
-          return meanX;
+          return originX + meanX;
         case 'regr_avgy':
-          return meanY;
+          return originY + meanY;
         case 'regr_sxx':
           return xx;
         case 'regr_sxy':
@@ -218,8 +284,11 @@ export function bivariateKernel(
           return yy;
         case 'regr_slope':
           return xx === 0 ? null : xy / xx;
-        case 'regr_intercept':
-          return xx === 0 ? null : meanY - (xy / xx) * meanX;
+        case 'regr_intercept': {
+          if (xx === 0) return null;
+          const slope = xy / xx;
+          return (originY - slope * originX) + (meanY - slope * meanX);
+        }
         case 'regr_r2':
           if (xx === 0) {
             return null;
