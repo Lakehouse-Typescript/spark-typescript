@@ -1158,13 +1158,17 @@ export class RDD<T> {
     }, descriptor ? { summarize: remoteFunctionCapture(descriptor) } : {}));
   }
 
-  /** Only a bare range can answer actions without evaluating user callbacks. */
-  #rangeSource() {
+  #untransformedRange() {
     const plan = this.#remotePlan;
     return plan && typeof plan !== 'function' && plan.source.kind === 'range' &&
-      plan.operations.length === 0 && this.#dependencies.length === 0 &&
-      !this.#shouldCache && !this.#checkpointRequested && !this.isCheckpointed()
+      plan.operations.length === 0 && this.#dependencies.length === 0
       ? plan.source : undefined;
+  }
+
+  /** Only skip reading the source when persistence has no work to do. */
+  #rangeSource() {
+    return this.#shouldCache || this.#checkpointRequested || this.isCheckpointed()
+      ? undefined : this.#untransformedRange();
   }
 
   #partitionCounts(): RDD<bigint> {
@@ -1269,8 +1273,22 @@ export class RDD<T> {
     });
   }
 
-  /** Summarizes numeric values in one pass over the partitions. */
+  #rangeStats(options: { readonly signal?: AbortSignal }): Promise<StatCounter> | undefined {
+    const range = this.#untransformedRange();
+    if (!range || range.outputBigInt) return;
+    // count() still materializes caches and checkpoints. Their presence must
+    // not change how the range is summed.
+    return this.count(options).then(count => {
+      this.context._outputSignal(options.signal).throwIfAborted();
+      if (count !== range.length) throw new SparkError('TASK_FAILED', 'Invalid range row count');
+      return StatCounter._fromRange(range.start, range.step, count);
+    });
+  }
+
+  /** Summarizes numeric values in one pass, or directly from number range bounds. */
   async stats(this: RDD<number>, options: { readonly signal?: AbortSignal } = {}): Promise<StatCounter> {
+    const range = this.#rangeStats(options);
+    if (range) return range;
     const descriptor = this.context.isRemote
       ? getRemoteTaskDescriptor(this.context.task(numericSummary))
       : undefined;
@@ -1285,6 +1303,8 @@ export class RDD<T> {
   }
 
   async sum(this: RDD<number>, options: { readonly signal?: AbortSignal } = {}): Promise<number> {
+    const range = this.#rangeStats(options);
+    if (range) return (await range).sum();
     const partials = await this.#summarizePartitions(async (visit) => {
       let sum = 0;
       await visit((value) => {

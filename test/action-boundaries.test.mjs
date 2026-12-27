@@ -77,6 +77,10 @@ test('summary actions require one valid result from each partition', async (t) =
     .set('spark.task.maxFailures', '1'));
   t.after(() => context.stop());
   const values = context.parallelize([1], 1);
+  const range = context.range(0, 3, 1, 1);
+  result = [2n];
+  await assert.rejects(range.stats(), { code: 'TASK_FAILED' });
+  await assert.rejects(range.sum(), { code: 'TASK_FAILED' });
   for (result of [[], [1n, 2n], ['1'], [-1n]]) {
     await assert.rejects(values.count(), { code: 'TASK_FAILED' });
     await assert.rejects(values.stats(), { code: 'TASK_FAILED' });

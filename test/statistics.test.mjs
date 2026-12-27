@@ -32,11 +32,45 @@ for (const remote of [false, true]) {
     assert.deepEqual(await context.parallelize([2, 2], 2).histogram(5), [[2, 2], [2n]]);
     const descending = context.range(10, -6, -3, 4);
     const scanned = context.parallelize([10, 7, 4, 1, -2, -5], 4);
+    const summary = await descending.stats();
+    assert.equal(summary.count(), 6n);
+    assert.equal(summary.min(), -5);
+    assert.equal(summary.max(), 10);
+    assert.equal(summary.sum(), 15);
+    assert.equal(summary.mean(), 2.5);
+    assert.equal(summary.variance(), 26.25);
+    assert.equal(summary.sampleVariance(), 31.5);
+    assert.equal(summary.stdev(), Math.sqrt(26.25));
+    assert.equal(summary.sampleStdev(), Math.sqrt(31.5));
     for (const buckets of [4, [-Infinity, -2, 0.5, 4, Infinity], [-2.5, 1, 7], [1.5, 3.5]]) {
       assert.deepEqual(await descending.histogram(buckets), await scanned.histogram(buckets));
     }
     const limit = Number.MAX_SAFE_INTEGER;
+    for (const partitions of [1, 2, 4]) {
+      // Nine terms centered on -3. Adding as doubles loses units before cancellation.
+      const range = context.range(-limit, limit, Math.floor(limit / 4), partitions);
+      assert.equal(await range.sum(), -27);
+      const stats = await range.stats();
+      assert.equal(stats.sum(), -27);
+      assert.equal(stats.mean(), -3);
+    }
+    const cached = context.range(-limit, limit, Math.floor(limit / 4), 2).cache();
+    assert.equal(await cached.sum(), -27);
+    assert.equal((await cached.stats()).sum(), -27);
+    cached.unpersist();
     const wide = context.range(-limit, limit, 1, 2);
+    const before = worker?.completedTaskCount;
+    const wideStats = await wide.stats({ signal: AbortSignal.timeout(5000) });
+    assert.equal(wideStats.count(), 2n * BigInt(limit));
+    assert.equal(wideStats.sum(), -limit);
+    assert.equal(wideStats.mean(), -0.5);
+    assert.equal(wideStats.min(), -limit);
+    assert.equal(wideStats.max(), limit - 1);
+    assert.equal(await wide.sum({ signal: AbortSignal.timeout(5000) }), -limit);
+    if (worker) assert.equal(worker.completedTaskCount - before, 4);
+    assert.throws(() => wide.checkpoint(), /before an RDD is evaluated/);
+    await assert.rejects(wide.stats({ signal: AbortSignal.abort() }), { name: 'AbortError' });
+    await assert.rejects(wide.sum({ signal: AbortSignal.abort() }), { name: 'AbortError' });
     const edges = [-Infinity, 1, limit - 1];
     assert.deepEqual(await wide.histogram(edges, { signal: AbortSignal.timeout(5000) }),
       [edges, [BigInt(limit) + 1n, BigInt(limit) - 1n]]);
@@ -74,6 +108,40 @@ for (const remote of [false, true]) {
     }
   });
 }
+
+test('range statistics handle empty and single rows and remain mutable', async (t) => {
+  const context = new SparkContext(new SparkConf({ master: 'local[2]' }));
+  t.after(() => context.stop());
+  const empty = await context.range(1, 0).stats();
+  assert.equal(empty.count(), 0n);
+  assert.equal(empty.sum(), 0);
+  assert.equal(empty.min(), Infinity);
+  assert.equal(empty.max(), -Infinity);
+  assert.ok(Number.isNaN(empty.mean()));
+  assert.ok(Number.isNaN(empty.variance()));
+  const single = await context.range(-3, -4, -5, 4).stats();
+  assert.equal(single.variance(), 0);
+  assert.ok(Number.isNaN(single.sampleVariance()));
+  single.add(3);
+  assert.equal(single.mean(), 0);
+  assert.equal(single.variance(), 9);
+  assert.equal(single.sampleVariance(), 18);
+  const zero = await context.range(0, 1).stats();
+  assert.equal(zero.add(2e-200).stdev(), 1e-200);
+
+  const max = Number.MAX_SAFE_INTEGER;
+  const high = await context.range(max - 20, max).stats();
+  assert.equal(high.mean(), max - 11); // midpoint rounds to the nearest even integer
+  assert.equal(high.variance(), 33.25);
+  high.add(max);
+  assert.equal(high.mean(), max - 10);
+  assert.equal(high.variance(), 110 / 3);
+  const mapped = context.range(0, 6).map(i => i * i);
+  assert.equal(await mapped.sum(), 55);
+  assert.equal((await mapped.stats()).max(), 25);
+  await assert.rejects(context.range(0n, 3n).stats(), /number values/);
+  await assert.rejects(context.range(0n, 3n).sum(), /number values/);
+});
 
 test('range histograms preserve empty, constant and rounded buckets', async (t) => {
   const context = new SparkContext(new SparkConf({ master: 'local[2]' }));

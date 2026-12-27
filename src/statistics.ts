@@ -118,13 +118,41 @@ export function numericSummary() {
 export class StatCounter {
   readonly #summary = numericSummary();
   readonly #state = this.#summary.state;
+  #rangeMean: number | undefined;
 
   constructor(values: Iterable<number> = []) {
     for (const value of values) this.add(value);
   }
 
+  /** @internal */
+  static _fromRange(start: bigint, step: bigint, count: bigint): StatCounter {
+    const result = new StatCounter();
+    if (count === 0n) return result;
+    const state = result.#state;
+    const last = start + (count - 1n) * step;
+    const twiceMean = start + last;
+    const total = count * twiceMean / 2n;
+    state.count = count;
+    state.min = Number(step > 0n ? start : last);
+    state.max = Number(step > 0n ? last : start);
+    state.sum = state.scaledSum = Number(total);
+    state.sumCorrection = Number(total - BigInt(state.sum));
+
+    // Use the midpoint directly to avoid rounding the total before division.
+    // Keep the lost half-unit for subsequent add() calls.
+    state.scale = start === 0n && count === 1n ? 0 : 1;
+    state.mean = Number(twiceMean) / 2;
+    result.#rangeMean = state.mean;
+    state.correction = Number(twiceMean - BigInt(2 * state.mean)) / 2;
+    // M2 = step² * n(n-1)(n+1) / 12. Three consecutive integers
+    // contain a multiple of three, leaving only an exact binary shift.
+    state.squaredDeviations = Number(step * step * count * (count - 1n) * (count + 1n) / 3n) / 4;
+    return result;
+  }
+
   add(value: number): this {
     if (typeof value !== 'number') throw invalidArgument('Statistics require number values');
+    this.#rangeMean = undefined;
     this.#summary.add(value);
     return this;
   }
@@ -139,6 +167,7 @@ export class StatCounter {
       !Number.isFinite(other.scale) || other.scale < 0 || typeof other.squaredDeviations !== 'number') {
       throw new SparkError('TASK_FAILED', 'Invalid partition statistics');
     }
+    if (other.count > 0n) this.#rangeMean = undefined;
     this.#summary.merge(other);
     return this;
   }
@@ -148,6 +177,7 @@ export class StatCounter {
   min(): number { return this.#state.min; }
   max(): number { return this.#state.max; }
   mean(): number {
+    if (this.#rangeMean !== undefined) return this.#rangeMean;
     const { count, scaledSum, sumCorrection, sumScale, min, max } = this.#state;
     if (count === 0n) return NaN;
     if (min === max) return min;

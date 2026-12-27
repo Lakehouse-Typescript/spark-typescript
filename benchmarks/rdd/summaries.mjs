@@ -64,8 +64,18 @@ try {
         const start = performance.now();
         const result = await workloads[index][name]();
         const elapsed = performance.now() - start;
-        reference ??= result;
-        assert.deepEqual(result, reference);
+        if (name === 'stats') {
+          // Online summaries and range formulas may differ in the last bits.
+          assert.deepEqual(result.slice(0, 5),
+            [BigInt(rows), rows * (rows - 1) / 2, 0, rows - 1, (rows - 1) / 2]);
+          const population = (rows * rows - 1) / 12;
+          const sample = rows * (rows + 1) / 12;
+          assert.ok(Math.abs(result[5] - population) <= population * 1e-12);
+          assert.ok(Math.abs(result[6] - sample) <= sample * 1e-12);
+        } else {
+          reference ??= result;
+          assert.deepEqual(result, reference);
+        }
         if (run >= 0) samples[index].push(elapsed);
       }
     }

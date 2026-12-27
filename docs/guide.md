@@ -119,10 +119,16 @@ The context also releases its persisted files when it stops. Use
 `getStorageLevel()` to inspect the current level.
 
 Call `stats()` once to get the count, sum, mean, extrema, variance and
-standard deviation in one pass. The mean tracks rounding corrections,
-while `sum()` follows partition addition order. Use `stdev()` directly
-for very large or very small measurements. It takes the square root
-before restoring the original units.
+standard deviation. On an untransformed number range, `stats()` and
+`sum()` use the range bounds and step. The sum rounds once, when the
+integer total is converted to a number. It is independent of partition
+count. The usual count job still runs, so caches and checkpoints are
+populated. A plain uncached range needs no row scan.
+
+For other numeric RDDs, `stats()` scans the rows once. The mean tracks
+rounding corrections, while `sum()` follows partition addition order.
+Use `stdev()` directly for very large or very small measurements. It takes
+the square root before restoring the original units.
 
 `histogram()` returns bigint counts. For a plain, uncached number range,
 it computes the counts from the range step and bucket edges without

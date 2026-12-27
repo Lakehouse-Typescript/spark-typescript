@@ -305,14 +305,20 @@ test('an action computes a disk partition itself when another action fails', asy
 
 test('numeric actions and samples stop when they are cancelled', async (t) => {
   const context = start(t);
-  const rows = context.range(0, 5_000_000, 1, 2);
   for (const action of [
-    (options) => rows.stats(options), (options) => rows.histogram([0, 10], options),
-    (options) => rows.takeSample(false, 5, 1, options),
+    (rows, options) => rows.stats(options), (rows, options) => rows.sum(options),
+    (rows, options) => rows.histogram([0, 10], options),
+    (rows, options) => rows.takeSample(false, 5, 1, options),
   ]) {
-    const startedAt = performance.now();
-    await assert.rejects(action({ signal: AbortSignal.timeout(20) }));
-    assert.ok(performance.now() - startedAt < 2_000);
+    // A plain range may finish from metadata. Cancel once a real scan starts.
+    const controller = new AbortController();
+    let visited = 0;
+    const rows = context.range(0, 5_000_000, 1, 2).map(value => {
+      if (++visited === 1) setImmediate(() => controller.abort());
+      return value;
+    });
+    await assert.rejects(action(rows, { signal: controller.signal }), { name: 'AbortError' });
+    assert.ok(visited > 0 && visited < 5_000_000);
   }
 });
 
