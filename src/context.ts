@@ -1651,6 +1651,11 @@ export class SparkContext {
     return buildJobPlan(rdd as RDD<unknown>);
   }
 
+  /** Calls `stop()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
+  }
+
   stop(): Promise<void> {
     // A task may request shutdown itself. Waiting for its own slot would deadlock.
     const calledFromTask = this.#taskScheduler.isRunningTask();

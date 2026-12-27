@@ -524,6 +524,14 @@ The worker accepts request bodies up to 64 MiB by default. For an 8 MiB
 ingress budget, set `maxRequestBytes: 8 * 1024 * 1024` on the worker server.
 Size shuffle responses separately with `maxResponseBytes`.
 
+## Resource cleanup
+
+Use `await using` with `SparkContext` to call `stop()` on scope exit. Use `await using`
+with `SparkWorkerServer` to call `close()` on scope exit.
+
+Keep the context in scope through the final action. Cleanup waits for the same shutdown
+sequence as an explicit stop.
+
 ## Development
 
 ```sh
