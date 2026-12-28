@@ -18,4 +18,4 @@
 - Read individual rows with `toLocalIterator` or access column vectors with `toColumnBatches`.
 - Filter a batch by position and project columns while reusing the original buffers.
 
-[Quick start](README.md#quick-start) · [Choose a reader](README.md#choose-a-reader) · [Embedded execution](README.md#embedded-execution) · [Streaming DataFrames](README.md#streaming-dataframes) · [SQL over RDD partitions](README.md#sql-over-rdd-partitions)
+[Quick start](README.md#quick-start) · [Choose a reader](README.md#choose-a-reader) · [Embedded execution](GUIDE.md#embedded-execution) · [Streaming DataFrames](GUIDE.md#streaming-dataframes) · [SQL over RDD partitions](GUIDE.md#sql-over-rdd-partitions)
