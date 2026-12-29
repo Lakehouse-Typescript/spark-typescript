@@ -164,3 +164,32 @@ test('DataFrames expose row and column streams and forward registered batches', 
   const signal = AbortSignal.abort(new Error('cancelled'));
   await assert.rejects(frame.toColumnBatches({ signal }).next(), /cancelled/);
 });
+
+test('create owns its context and tables and preserves the shared session', async () => {
+  const builder = SparkSession.builder().appName('first').master('local[1]');
+  const first = builder.create();
+  assert.equal(SparkSession.getActiveSession(), undefined);
+  const shared = SparkSession.builder().appName('shared').getOrCreate();
+  const second = builder.appName('second').master('local[2]').create();
+  try {
+    assert.equal(SparkSession.builder().getOrCreate(), shared);
+    assert.equal(first.sparkContext.appName, 'first');
+    assert.equal(first.sparkContext.defaultParallelism, 1);
+    assert.equal(second.sparkContext.appName, 'second');
+    assert.equal(second.sparkContext.defaultParallelism, 2);
+    const sessions = [first, second, shared];
+    for (const [i, session] of sessions.entries()) {
+      session.registerTable('items', memorySource([{ name: 'id', type: 'integer' }], [[i]]));
+    }
+    const read = (session) => session.sql('SELECT id FROM items').collect();
+    assert.deepEqual(await Promise.all(sessions.map(read)), [[[0]], [[1]], [[2]]]);
+    await first.stop();
+    assert.deepEqual(await read(second), [[1]]);
+    assert.equal(SparkSession.getActiveSession(), shared);
+    await shared.stop();
+    assert.equal(SparkSession.getActiveSession(), undefined);
+    assert.deepEqual(await read(second), [[1]]);
+  } finally {
+    await Promise.all([first.stop(), second.stop(), shared.stop()]);
+  }
+});

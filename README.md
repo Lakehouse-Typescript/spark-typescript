@@ -1,6 +1,6 @@
-# Spark TypeScript — Distributed data pipelines and DataFrames
+# Spark TypeScript
 
-Process partitioned data with a Spark-inspired RDD API in Node.js. Run transformations locally or send work to remote executors. Use DataFrames to read Iceberg, Delta Lake, Parquet and Kafka.
+Process data in parallel on your machine or on remote executors. In Node.js, use Spark-style RDDs to transform partitioned data or DataFrames to read Iceberg, Delta Lake, Parquet and Kafka.
 
 Node.js 22.15+ · [`spark-typescript` on npm](https://www.npmjs.com/package/spark-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/FEATURES.md) · [DataFrame and SQL examples](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -10,7 +10,7 @@ Node.js 22.15+ · [`spark-typescript` on npm](https://www.npmjs.com/package/spar
 npm install spark-typescript
 ```
 
-Save this as `example.mts` and run `node --experimental-strip-types example.mts`. It splits four lines across three partitions and counts the words.
+Save this as `example.mts` and run `node --experimental-strip-types example.mts`. It splits four lines across three partitions, then combines the counts for each word.
 
 ```ts
 import { SparkConf, SparkContext } from "spark-typescript";
@@ -32,7 +32,13 @@ try {
 }
 ```
 
-Expect `one` once, `two` twice and `three` three times, in any order. The transformations build a plan. Calling `collect()` runs it and brings one count per key to the driver.
+You’ll get these three pairs. Their order can vary.
+
+```text
+[ [ 'one', 1 ], [ 'two', 2 ], [ 'three', 3 ] ]
+```
+
+`flatMap` splits the lines into words. `mapToPair` gives each occurrence a count of one, and `reduceByKey` adds the counts for matching words. Calling `collect()` runs the plan and returns the totals to the driver.
 
 ## Choose a reader
 

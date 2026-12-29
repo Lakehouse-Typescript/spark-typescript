@@ -77,6 +77,26 @@ test('Parquet rejects incompatible appends before publication and reads undersco
   assert.equal(await spark.read.parquet(path).count(), 3n);
 });
 
+test('Parquet writes Spark partition paths for Unicode names, values and reserved characters', async t => {
+  const {spark, path} = await fixture(t);
+  const frame = spark.range(4).select('id',
+    "case id when 0 then '東京' when 1 then 'São Paulo' when 2 then 'x/y=1%*?#' else 'Zürich' end as `région`");
+  await frame.write.partitionBy('région').save(path);
+  assert.deepEqual((await readdir(path)).sort(), [
+    process.platform === 'win32' ? 'région=São%20Paulo' : 'région=São Paulo',
+    'région=Zürich', 'région=x%2Fy%3D1%25%2A%3F%23', 'région=東京',
+  ]);
+  assert.deepEqual(await spark.read.parquet(path).orderBy('id').collect(), await frame.collect());
+});
+
+test('Parquet groups empty and null keys in the default partition and preserves physical values', async t => {
+  const {spark, path} = await fixture(t);
+  const frame = spark.range(3).select('id', "case id when 0 then '' when 1 then 'city' else null end as _region");
+  await frame.write.partitionBy('_region').save(path);
+  assert.deepEqual((await readdir(path)).sort(), ['_region=__HIVE_DEFAULT_PARTITION__', '_region=city']);
+  assert.deepEqual(await spark.read.parquet(path).orderBy('id').collect(), [[0n, ''], [1n, 'city'], [2n, null]]);
+});
+
 test('overwritePartitions replaces only the incoming Iceberg partition', async t => {
   const {spark, path} = await fixture(t);
   await spark.range(4).select('id', "case id % 2 when 0 then 'a' else 'b' end as city")

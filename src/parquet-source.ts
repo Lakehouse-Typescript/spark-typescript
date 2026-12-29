@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { INTERNAL_FACTORY_TOKEN } from './internal.js';
 import { fileRows } from './execution/file-blocks.js';
+import { visibleInputName, visibleInputPath } from './file-system.js';
 import * as parquet from 'parquet-typescript';
 import { parquetFooter, parquetReadLayout, parquetSchema, type parquetTypes } from 'parquet-typescript/internal';
 import type { IcebergField, IcebergFieldType, IcebergScanTable } from 'spark-sql';
@@ -101,15 +102,22 @@ async function* pathsFor(context: SparkContext, paths: readonly string[], signal
     const location = context._location(path);
     if (typeof location === 'string' && (await stat(location)).isDirectory()) {
       const entries = await readdir(location, { withFileTypes: true });
-      for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
-        if (/^[._]/.test(entry.name) && !(entry.isDirectory() && entry.name.includes('='))) continue;
-        const child = join(location, entry.name);
-        if (entry.isDirectory() && entry.name.includes('=')) yield* pathsFor(context, [child], signal);
-        else if (entry.isFile() && /\.parquet$/i.test(entry.name)) yield child;
+      // Include the separator in the sort key so east-west/ precedes east/.
+      const names: string[] = [];
+      for (const entry of entries) {
+        if (entry.isDirectory() && entry.name.includes('=')) names.push(entry.name + '/');
+        else if (entry.isFile() && visibleInputName(entry.name) && /\.parquet$/i.test(entry.name)) names.push(entry.name);
+      }
+      for (const name of names.sort()) {
+        const child = join(location, name);
+        if (name.endsWith('/')) yield* pathsFor(context, [child], signal);
+        else yield child;
       }
     } else if (typeof location !== 'string' && path.endsWith('/')) {
-      const entries = await location.fs.list(location.path, signal);
-      yield* entries.filter(entry => !/(?:^|\/)[._]/.test(entry) && /\.parquet$/i.test(entry))
+      const entries = await location.fs.list(location.path, signal, { includePartitionDirectories: true });
+      const prefix = location.path === '/' ? '/' : location.path + '/';
+      yield* entries.filter(entry => /\.parquet$/i.test(entry) &&
+        visibleInputPath(entry.startsWith(prefix) ? entry.slice(prefix.length) : entry, true))
         .map(entry => location.root + entry).sort();
     } else {
       yield path;

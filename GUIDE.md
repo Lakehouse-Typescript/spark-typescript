@@ -257,6 +257,11 @@ destination, `append` to add data, or `overwrite` to replace it. Pass
 | Hudi | Supply `recordKey` on creation. Choose `orderingFields` for event ordering and `tableType` for copy-on-write or merge-on-read. Append mode defaults to upsert. |
 | Parquet | Use a dedicated dataset directory. `compression` and `maxRowsPerFile` control file encoding and size. Readers may see individual files arrive during an append. |
 
+Parquet partition paths follow Spark's escaping rules. For example, `東京`
+stays readable in `city=東京/` and `a/b` becomes `city=a%2Fb/`. Empty strings
+and nulls share the `__HIVE_DEFAULT_PARTITION__` directory. The Parquet files
+preserve both values, and Apache Spark reads the directory key as null.
+
 For Hudi, set `operation` to `insert` or `bulk_insert` for streaming ingestion
 of new records. Upserts retain incoming rows for deduplication and deletes
 retain keys. Use `insert_overwrite` for incoming partitions or
@@ -356,7 +361,10 @@ for await (const batch of recent.toColumnBatches({ batchSize: 1024 })) {
 Pass a file path, file URL, local directory, or an ordered array of paths.
 For a registered Spark filesystem with `size` and `readRange`, use a trailing
 slash to list a directory. Directory scans sort visible `.parquet` files
-by path. Files can reorder columns and must agree on column names and types.
+by full path within each input. Local, S3 and HDFS scans include partition
+directories such as `day=1/_region=east/`. Custom filesystems can use
+the `includePartitionDirectories` option passed to `list()` to include
+these directories. Files can reorder columns and must agree on column names and types.
 A column becomes nullable if any file marks it optional.
 
 The driver reads footers for schema discovery and counts. With remote

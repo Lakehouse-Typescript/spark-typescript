@@ -7,6 +7,16 @@ import { parquetSource } from './parquet-source.js';
 import { fieldType } from './frame-values.js';
 import { checkOptions, objects, type WriteRequest } from './frame-writer.js';
 
+function escapeAscii(char: string): string {
+  return '%' + char.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0');
+}
+
+// Spark decodes each %XX as one character, so keep Unicode intact and escape reserved ASCII.
+function escapePartitionName(value: string): string {
+  const escaped = value.replace(/[\x00-\x1f\x7f"#%'*/:=?[\]\\^{]/g, escapeAscii);
+  return process.platform === 'win32' ? escaped.replace(/[ <>|]/g, escapeAscii) : escaped;
+}
+
 async function checkDirectory(path: string): Promise<void> {
   for (const entry of await readdir(path, {withFileTypes: true})) {
     if (entry.isDirectory() && /^[^=]+=/.test(entry.name)) await checkDirectory(join(path, entry.name));
@@ -26,6 +36,7 @@ export async function writeParquet(request: WriteRequest) {
   const limit = Number(options.get('maxrowsperfile') ?? 100_000);
   if (!Number.isSafeInteger(limit) || limit < 1) throw invalidArgument('Invalid maxRowsPerFile');
   const schema = columns.map(column => ({name: column.name, type: fieldType(column), required: column.nullable === false}));
+  const keys = partitions.map(name => ({name, prefix: escapePartitionName(name) + '='}));
   const path = resolve(request.path);
   if (exists) await checkDirectory(path);
   await mkdir(dirname(path), {recursive: true});
@@ -46,8 +57,8 @@ export async function writeParquet(request: WriteRequest) {
   }
   try {
     for await (const row of objects(request, true)) {
-      const folder = partitions.map(name => encodeURIComponent(name) + '=' +
-        encodeURIComponent(String(row[name] ?? '__HIVE_DEFAULT_PARTITION__'))).join('/');
+      const folder = keys.map(({name, prefix}) =>
+        prefix + escapePartitionName(String(row[name] ?? '') || '__HIVE_DEFAULT_PARTITION__')).join('/');
       let rows = groups.get(folder);
       if (!rows) groups.set(folder, rows = []);
       rows.push(row);

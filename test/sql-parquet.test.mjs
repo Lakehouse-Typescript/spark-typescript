@@ -1,6 +1,6 @@
 import { SparkConf, SparkContext, SparkWorkerServer } from 'spark-typescript';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -132,12 +132,63 @@ test('Parquet directories sort files, ignore markers and resolve reordered colum
   assert.throws(() => spark.read.parquet([]), /empty/);
 });
 
+test('Parquet listings retain underscore partitions while skipping hidden files and staging folders', async t => {
+  const spark = session(t);
+  const files = new Map([
+    ['/table/day=1/_region=east/part.parquet', writeParquet(schema, [{ id: 1n, label: 'east' }])],
+    ['/table/day=2/_region=west/part.parquet', writeParquet(schema, [{ id: 2n, label: 'west' }])],
+    ['/extra.parquet', writeParquet(schema, [{ id: 3n, label: 'extra' }])],
+  ]);
+  spark.sparkContext.registerFileSystem('memory://lake', {
+    async list() {
+      return [
+        '/table/day=2/_region=west/part.parquet',
+        '/table/_temporary/day=2/part.parquet',
+        '/table/day=1/_region=east/part.parquet',
+        '/table/day=1/_region=east/_old=1.parquet',
+        '/table/day=1/.staging/part.parquet',
+      ];
+    },
+    async size(path) { return files.get(path).length; },
+    async *readRange(path, start, end) { yield files.get(path).subarray(start, end); },
+  });
+  const frame = spark.read.parquet(['memory://lake/extra.parquet', 'memory://lake/table/']);
+  assert.equal(await frame.count(), 3n);
+  assert.deepEqual(await frame.select('id').collect(), [[3n], [1n], [2n]]);
+});
+
+test('Parquet scans apply visibility below the requested directory', async t => {
+  const spark = session(t);
+  const bytes = writeParquet(schema, [{ id: 7n, label: 'snapshot' }]);
+  spark.sparkContext.registerFileSystem('memory://lake', {
+    async list(path) { return [path + '/part.parquet', path + '/_temporary/part.parquet']; },
+    async size() { return bytes.length; },
+    async *readRange(_path, start, end) { yield bytes.subarray(start, end); },
+  });
+  assert.deepEqual(await spark.read.parquet('memory://lake/_snapshots/run/').collect(), [[7n, 'snapshot']]);
+});
+
+test('Parquet directories order partition prefixes by full file path', async t => {
+  const spark = session(t);
+  const dir = await mkdtemp(join(tmpdir(), 'spark-directory-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const [label, id] of [['east', 1n], ['east-west', 2n], ['east.1', 3n]]) {
+    const folder = join(dir, 'region=' + label);
+    await mkdir(folder);
+    await writeFile(join(folder, 'part.parquet'), writeParquet(schema, [{ id, label }]));
+  }
+  const ids = spark.read.parquet(dir).select('id');
+  assert.deepEqual(await ids.limit(1).collect(), [[2n]]);
+  assert.deepEqual(await ids.collect(), [[2n], [3n], [1n]]);
+});
+
 test('Parquet workers read file payloads and return multiple bounded blocks in file order', async t => {
   const authToken = 'spark-parquet-storage-worker-1234';
   const files = new Map();
   const visits = [new Set(), new Set()];
   for (let i = 0; i < 4; i++) {
-    files.set('/data/' + i + '.parquet', writeParquet(schema,
+    const file = i === 0 ? '0.parquet' : '_region=' + i + '/part.parquet';
+    files.set('/data/' + file, writeParquet(schema,
       Array.from({length: 500}, (_, j) => ({ id: BigInt(500 * i + j), label: 'z'.repeat(128) })),
       {compression: 'snappy'}));
   }

@@ -33,9 +33,22 @@ export interface SparkFileSystem {
   discardParts?(path: string): Promise<void>;
   size?(path: string, signal: AbortSignal): Promise<number>;
   readRange?(path: string, start: number, end: number, signal: AbortSignal): AsyncIterable<Uint8Array>;
-  list(path: string, signal: AbortSignal): Promise<string[]>;
+  /** Parquet scans also visit partition directories such as _region=east. */
+  list(
+    path: string, signal: AbortSignal, options?: { readonly includePartitionDirectories?: boolean },
+  ): Promise<string[]>;
   read(path: string, signal: AbortSignal): AsyncIterable<Uint8Array>;
   publish(path: string, files: readonly SparkOutputFile[], signal: AbortSignal): Promise<void>;
+}
+
+/** Hidden files remain hidden even when their names look like partition keys. */
+export function visibleInputName(name: string, partitionDirectory = false): boolean {
+  return !/^[._]/.test(name) || (partitionDirectory && name.startsWith('_') && name.includes('='));
+}
+
+export function visibleInputPath(relative: string, includePartitionDirectories = false): boolean {
+  return relative.split('/').every((name, index, parts) =>
+    visibleInputName(name, includePartitionDirectories && index < parts.length - 1));
 }
 
 export interface StageWriter {

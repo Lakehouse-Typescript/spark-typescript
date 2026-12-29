@@ -541,6 +541,13 @@ export class SparkSessionBuilder {
   getOrCreate(): SparkSession {
     const active = SparkSession.getActiveSession();
     if (active !== undefined) return active;
+    const session = this.create();
+    SparkSession.activate(session);
+    return session;
+  }
+
+  /** Create an independent session and context, preserving the active session. */
+  create(): SparkSession {
     const ignored = this.#conf.getAll().map(([key]) => key).filter((key) =>
       key.startsWith('spark.sql.') && key !== 'spark.sql.autoBroadcastJoinThreshold' &&
       key !== 'spark.sql.adaptive.advisoryPartitionSizeInBytes');
@@ -548,9 +555,7 @@ export class SparkSessionBuilder {
       process.emitWarning(`These settings have no effect in spark-typescript: ${ignored.join(', ')}. ` +
         'Use sqlOptions() to configure SQL queries');
     }
-    const session = new SparkSession(new SparkContext(this.#conf), this.#sqlOptions);
-    SparkSession.activate(session);
-    return session;
+    return new SparkSession(new SparkContext(this.#conf), this.#sqlOptions);
   }
 }
 

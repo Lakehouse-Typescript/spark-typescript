@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
-import type { SparkFileSystem, SparkOutputFile, StagedPart, OutputMarker } from './file-system.js';
+import {
+  visibleInputName, type SparkFileSystem, type SparkOutputFile, type StagedPart, type OutputMarker,
+} from './file-system.js';
 
 interface Status {
   getLen(): bigint;
@@ -42,7 +44,7 @@ export function hdfsFileSystem<P>(client: SparkHdfsClient<P>, Path: new (path: s
         }
       } finally { await input.close(); }
     },
-    async list(path, signal) {
+    async list(path, signal, options) {
       const files: string[] = [];
       async function visit(name: string, status: Status): Promise<void> {
         signal.throwIfAborted();
@@ -50,7 +52,9 @@ export function hdfsFileSystem<P>(client: SparkHdfsClient<P>, Path: new (path: s
         else if (status.isDirectory()) {
           for (const child of await client.listStatus(new Path(name))) {
             const base = child.getPath().getName();
-            if (!/^[._]/.test(base)) await visit(posix.join(name, base), child);
+            if (visibleInputName(base, options?.includePartitionDirectories && child.isDirectory())) {
+              await visit(posix.join(name, base), child);
+            }
           }
         }
       }

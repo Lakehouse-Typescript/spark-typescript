@@ -6,7 +6,7 @@ import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import test from 'node:test';
-import { SparkConf, SparkContext, SparkWorkerServer, s3FileSystem } from '../dist/index.js';
+import { SparkConf, SparkContext, SparkWorkerServer, hdfsFileSystem, s3FileSystem } from '../dist/index.js';
 
 async function setup(t) {
   const root = await mkdtemp(join(tmpdir(), 'spark-storage-'));
@@ -67,6 +67,40 @@ test('S3 listing follows pagination, skips hidden objects and preserves codecs a
   client.getObject = async () => { throw new Error('download interrupted'); };
   await assert.rejects(sc.textFile('s3://bucket/data').collect(), /download interrupted/);
   assert.deepEqual(await readdir(scratch), []);
+});
+
+test('S3 and HDFS listings can include partition directories without exposing hidden files', async () => {
+  const paths = [
+    '/data/day=1/_region=east/part.parquet', '/data/day=1/_region=east/_old=1.parquet',
+    '/data/day=1/.pending=1/part.parquet', '/data/_temporary/_region=east/part.parquet',
+    '/data/part.parquet', '/data/_SUCCESS',
+  ];
+  const s3 = s3FileSystem({
+    async listObjectsV2() { return { Contents: paths.map(path => ({ Key: path.slice(1) })) }; },
+  }, 'lake');
+  class Path {
+    constructor(name) { this.name = name; }
+  }
+  const status = path => ({
+    isFile: () => paths.includes(path),
+    isDirectory: () => !paths.includes(path),
+    getPath: () => ({ getName: () => path.split('/').at(-1) }),
+  });
+  const hdfs = hdfsFileSystem({
+    async getFileStatus(path) { return status(path.name); },
+    async listStatus(path) {
+      const prefix = path.name + '/';
+      const children = paths.filter(name => name.startsWith(prefix))
+        .map(name => prefix + name.slice(prefix.length).split('/')[0]);
+      return [...new Set(children)].map(status);
+    },
+  }, Path);
+  const { signal } = new AbortController();
+  for (const fs of [s3, hdfs]) {
+    assert.deepEqual(await fs.list('/data', signal), ['/data/part.parquet']);
+    const listed = await fs.list('/data', signal, { includePartitionDirectories: true });
+    assert.deepEqual(listed.sort(), ['/data/day=1/_region=east/part.parquet', '/data/part.parquet']);
+  }
 });
 
 test('S3 leaves uncertain uploads hidden and rolls back definite failures', async t => {

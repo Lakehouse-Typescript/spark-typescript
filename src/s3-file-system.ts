@@ -1,5 +1,7 @@
 import { copyParts, partBytes, streamingUpload, supportsMultipart, type MultipartClient } from './s3-multipart.js';
-import type { SparkFileSystem, SparkOutputFile, StagedPart, OutputMarker } from './file-system.js';
+import {
+  visibleInputPath, type SparkFileSystem, type SparkOutputFile, type StagedPart, type OutputMarker,
+} from './file-system.js';
 import type { ReadStream } from 'node:fs';
 
 type ObjectKey = { Bucket: string; Key: string };
@@ -61,7 +63,7 @@ export function s3FileSystem(
       }
       yield* result.Body as AsyncIterable<Uint8Array>;
     },
-    async list(path, signal) {
+    async list(path, signal, options) {
       const prefix = path.slice(1);
       const directory = prefix ? prefix + '/' : '';
       const files: string[] = [];
@@ -74,7 +76,9 @@ export function s3FileSystem(
         if (relative.split('/').pop() === '_SPARK_WRITING') {
           throw new Error('S3 output publication is incomplete');
         }
-        if (!name.endsWith('/') && !relative.split('/').some(part => /^[._]/.test(part))) files.push('/' + name);
+        if (!name.endsWith('/') && visibleInputPath(relative, options?.includePartitionDirectories)) {
+          files.push('/' + name);
+        }
       }
       if (!exists) throw new Error('S3 input does not exist: ' + path);
       return files;
