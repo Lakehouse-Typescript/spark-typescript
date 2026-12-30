@@ -78,7 +78,9 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "lint": "npm run lint:errors",
+    "lint": "node scripts/lint.mjs && npm run lint:errors",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -132,6 +134,7 @@
     "arrow-typescript": ">=0.1.0",
     "c8": "12.0.0",
     "hive-driver": ">=1.0.1",
+    "oxlint": ">=1.95.0",
     "spark-typescript": "file:.",
     "spark-sql": ">=0.3.0",
     "ts-spark-connector": ">=3.5.1",
