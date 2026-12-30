@@ -10,6 +10,7 @@ import {
   arrayRows,
   deferredRows,
   drainRows,
+  emptyRows,
   filterRows,
   flatMapRows,
   generatedRows,
@@ -18,6 +19,7 @@ import {
   repeatedRows,
   rowsOf,
   RowStream,
+  taskCheckpoint,
   type MaybePromise,
   type RowIterator,
   type SyncOrAsyncIterable,
@@ -113,6 +115,32 @@ type GroupedPair<K, V, W> = Pair<K, readonly [readonly V[], readonly W[]]>;
 interface CombineByKeyMapOutput<K, C> {
   readonly groups: ReadonlyMap<number, readonly SparkKeyEntry<K, C>[]>;
   readonly spills: ReadonlyMap<number, readonly ShuffleBlockSlice[]>;
+}
+
+/** Map tasks finish out of order. Index their nonempty blocks in input order. */
+async function indexCombineOutputs<K, C>(
+  outputs: readonly CombineByKeyMapOutput<K, C>[], signal: AbortSignal,
+) {
+  const groups = new Map<number, (readonly SparkKeyEntry<K, C>[])[]>();
+  const spills = new Map<number, ShuffleBlockSlice[]>();
+  let blocks = 0;
+  for (const output of outputs) {
+    for (const [target, entries] of output.groups) {
+      const checkpoint = taskCheckpoint(signal, blocks++);
+      if (checkpoint) { await checkpoint; }
+      const chunks = groups.get(target);
+      if (chunks) { chunks.push(entries); }
+      else { groups.set(target, [entries]); }
+    }
+    for (const [target, slices] of output.spills) {
+      const checkpoint = taskCheckpoint(signal, blocks++);
+      if (checkpoint) { await checkpoint; }
+      const existing = spills.get(target);
+      if (existing) { appendValues(existing, slices); }
+      else { spills.set(target, [...slices]); }
+    }
+  }
+  return { groups, spills };
 }
 
 /** Controls how combiners are copied between the two sides of a shuffle. */
@@ -693,7 +721,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
             evaluation.registerCleanup(store, () => store.close());
             return store;
           });
-        const { mapOutputs, buckets } = await evaluation.getOrCreate(shuffleKey, async () => {
+        const { groups, spills, buckets } = await evaluation.getOrCreate(shuffleKey, async () => {
           const memoryLimitBytes = parseMemoryLimitBytes(
             context.conf.get('spark.memory.limit'),
           );
@@ -791,12 +819,14 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
               return { groups: new Map(), spills };
             },
           );
-          return { mapOutputs, buckets };
+          // With a memory limit every map task spills its final groups as well.
+          return { ...await indexCombineOutputs(mapOutputs, evaluation.signal), buckets };
         });
         const counters = combineCounters(TaskContext.getOptional());
         const mergeBucket = async (target: number): Promise<RowIterator<Pair<K, C>>> => {
-          const hasSpills = mapOutputs.some((local) => local.spills.has(target));
-          const spillStore = hasSpills ? await getSpillStore() : undefined;
+          const chunks = groups.get(target);
+          const slices = spills.get(target);
+          if (!chunks && !slices) { return emptyRows(); }
           const merged = new SparkKeyMap<K, C>();
           const mergePair = (
             key: K, combiner: C, structure: string | undefined,
@@ -814,9 +844,10 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
             entry.value = combined;
             return undefined;
           };
-          for (const local of mapOutputs) {
-            for (const address of local.spills.get(target) ?? []) {
-              const bytes = await spillStore?.readPart(
+          if (slices) {
+            const spillStore = await getSpillStore();
+            for (const address of slices) {
+              const bytes = await spillStore.readPart(
                 address.address,
                 address.offset,
                 address.length,
@@ -831,11 +862,19 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
                 ([key, combiner]) => mergePair(key, combiner, keyStructure(key)),
               );
             }
-            await drainRows(
-              new RowStream(arrayRows(local.groups.get(target) ?? [])),
-              evaluation.signal,
-              ({ key, value, structure }) => mergePair(key, value, structure),
-            );
+          }
+          if (chunks) {
+            let index = 0;
+            for (const entries of chunks) {
+              for (const { key, value, structure } of entries) {
+                const checkpoint = taskCheckpoint(evaluation.signal, index++);
+                if (checkpoint) { await checkpoint; }
+                const pending = mergePair(key, value, structure);
+                if (pending) { await pending; }
+                // A synchronous combiner can also cancel the job.
+                evaluation.signal.throwIfAborted();
+              }
+            }
           }
           if (counters) counters.peakReduceKeys = Math.max(counters.peakReduceKeys, merged.size);
           const { records } = merged;
@@ -847,8 +886,13 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
           });
         };
         if (buckets === 1) return mergeBucket(partitionId);
+        const targets: number[] = [];
+        for (let bucket = 0; bucket < buckets; bucket++) {
+          const target = partitionId * buckets + bucket;
+          if (spills.has(target)) { targets.push(target); }
+        }
         return flatMapRows(
-          generatedRows(buckets, evaluation.signal, (bucket) => partitionId * buckets + bucket),
+          arrayRows(targets, evaluation.signal),
           async (target) => new RowStream(await mergeBucket(target)),
           evaluation.signal,
         );
@@ -1154,14 +1198,9 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
             });
             return local;
           });
-          const output = emptyBuckets<K, V>(numPartitions);
-          for (const partition of partitions) {
-            for (const [target, rows] of partition) {
-              for (const row of rows) output[target]!.push(row);
-            }
-          }
+          const output = mergePairBuckets(partitions, numPartitions);
           return evaluation.runTasks(Array.from({ length: numPartitions }, (_, index) => index),
-            (target) => sortPairs(output[target]!, compare, ascending));
+            (target) => sortPairs(output[target] ?? [], compare, ascending));
         });
         if (Array.isArray(output)) {
           return copiedRows(output[partitionId] ?? [], evaluation.signal);
@@ -1238,7 +1277,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
           const output = await assignPairs(source, numPartitions, partitioner, evaluation);
           return evaluation.runTasks(
             Array.from({ length: numPartitions }, (_, index) => index),
-            (target) => sortPairs([...output[target]!], compare, ascending, compare),
+            (target) => sortPairs(output[target]?.slice() ?? [], compare, ascending, compare),
           );
         });
         return copiedRows(buckets[partitionId] ?? [], evaluation.signal);
@@ -1335,7 +1374,8 @@ function createRangeSampler<K, V>(
   const sampleTask = async (rows: AsyncIterable<Pair<K, V>>) => {
     const sample: K[] = [];
     let count = 0;
-    let state = (seed ^ Math.imul(TaskContext.get().partitionId + 1, 0x9e3779b9)) | 0;
+    const task = TaskContext.get();
+    let state = (seed ^ Math.imul(task.partitionId + 1, 0x9e3779b9)) | 0;
     if (state === 0) state = 0x6d2b79f5;
     const random = (): number => {
       state ^= state << 13;
@@ -1343,7 +1383,7 @@ function createRangeSampler<K, V>(
       state ^= state << 5;
       return (state >>> 0) / 0x1_0000_0000;
     };
-    for await (const pair of rows) {
+    const visit = (pair: Pair<K, V>): void => {
       if (!Array.isArray(pair) || pair.length !== 2) {
         throw new TypeError('sortByKey() sampling input must contain key-value pairs');
       }
@@ -1354,6 +1394,12 @@ function createRangeSampler<K, V>(
         const index = Math.floor(random() * count);
         if (index < sampleSizePerPartition) sample[index] = pair[0];
       }
+    };
+    if (task._drainRows) {
+      await task._drainRows(rows, visit);
+    } else {
+      // Older workers only expose the async iterator.
+      for await (const pair of rows) { visit(pair); }
     }
     return [{ count, sample }];
   };
@@ -1691,8 +1737,19 @@ export function exactSampleCount(total: bigint, fraction: number): number {
   return Number(sampleCount);
 }
 
-function emptyBuckets<K, V>(count: number): Pair<K, V>[][] {
-  return Array.from({ length: count }, () => []);
+/** The first contributing task owns a fresh array that can become the output bucket. */
+function mergePairBuckets<K, V>(
+  partitions: readonly Map<number, Pair<K, V>[]>[], numPartitions: number,
+): Pair<K, V>[][] {
+  const output = new Array<Pair<K, V>[]>(numPartitions);
+  for (const partition of partitions) {
+    for (const [target, rows] of partition) {
+      const bucket = output[target];
+      if (bucket) { appendValues(bucket, rows); }
+      else { output[target] = rows; }
+    }
+  }
+  return output;
 }
 
 /** Assigns every pair to an output partition, keeping input partition order. */
@@ -1703,21 +1760,17 @@ async function assignPairs<K, V>(
   evaluation: EvaluationContext,
 ): Promise<Pair<K, V>[][]> {
   const localOutputs = await evaluation.runPartitions(source, async (_partitionId, values) => {
-    const local = emptyBuckets<K, V>(numPartitions);
+    const local = new Map<number, Pair<K, V>[]>();
     await drainRows(values, evaluation.signal, (pair) => {
       const target = assign(pair[0], numPartitions);
       validateTargetPartition(target, numPartitions);
-      local[target]!.push(pair);
+      const bucket = local.get(target);
+      if (bucket) { bucket.push(pair); }
+      else { local.set(target, [pair]); }
     });
     return local;
   });
-  const output = emptyBuckets<K, V>(numPartitions);
-  for (const local of localOutputs) {
-    for (let target = 0; target < numPartitions; target += 1) {
-      appendValues(output[target]!, local[target]!);
-    }
-  }
-  return output;
+  return mergePairBuckets(localOutputs, numPartitions);
 }
 
 /** Groups each input partition by key, keeping the order of keys and values. */

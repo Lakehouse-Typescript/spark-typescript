@@ -122,6 +122,31 @@ for (const remote of [false, true]) {
   });
 }
 
+test('SQL counts close invalid input early and preserve source failures', async t => {
+  const sc = new SparkContext(new SparkConf().setMaster('local[1]').set('spark.task.maxFailures', '1'));
+  t.after(() => sc.stop());
+  const columns = [schema[0]];
+  let closed = false;
+  const invalid = sc.range(0, 1).mapPartitions(async function* () {
+    try {
+      yield [1];
+      yield [null];
+      assert.fail('read past the first invalid row');
+    } finally {
+      closed = true;
+    }
+  });
+  await assert.rejects(rddTableProvider(invalid, columns).countRows({}), /column id .* received null/);
+  assert.equal(closed, true);
+
+  const failure = new Error('input failed');
+  const failed = sc.range(0, 2).map(id => {
+    if (id === 1) throw failure;
+    return [id];
+  });
+  await assert.rejects(rddTableProvider(failed, columns).countRows({}), error => error === failure);
+});
+
 test('partition flushes preserve group order and merge repeated keys', async t => {
   const sc = new SparkContext(new SparkConf().setMaster('local[2]'));
   t.after(() => sc.stop());
@@ -132,6 +157,24 @@ test('partition flushes preserve group order and merge repeated keys', async t =
   const partials = source.aggregatePartitions({ columns }, plan);
   const result = await Array.fromAsync(mergePartitionGroups(plan, 1, partials, () => {}, () => {}));
   assert.deepEqual(result, Array.from({ length: 4096 }, (_, i) => [i, i < 4 ? 2n : 1n]));
+});
+
+test('partition aggregates keep scalar, null and composite keys distinct', async t => {
+  const sc = new SparkContext(new SparkConf().setMaster('local[1]'));
+  t.after(() => sc.stop());
+  const columns = [{ name: 'label', type: 'string' }, { name: 'id', type: 'bigint' }];
+  const rows = [[null, 7], ['null', 7n], [null, 7n], ['[null]', null], ['null', null]];
+  const source = rddTableProvider(sc.parallelize(rows, 1), columns);
+  const counts = keys => Array.fromAsync(source.aggregatePartitions({ columns }, {
+    keys, calls: [{ op: 'count', slot: null }],
+  }), group => [group.keys, group.states[0].count]);
+
+  assert.deepEqual(await counts([]), [[[], 5n]]);
+  assert.deepEqual(await counts([0]), [[[null], 2n], [['null'], 2n], [['[null]'], 1n]]);
+  assert.deepEqual(await counts([1]), [[[7n], 3n], [[null], 2n]]);
+  assert.deepEqual(await counts([1, 0]), [
+    [[7n, null], 2n], [[7n, 'null'], 1n], [[null, '[null]'], 1n], [[null, 'null'], 1n],
+  ]);
 });
 
 test('remote SQL joins preserve duplicate pairs and isolate null composite keys', async t => {

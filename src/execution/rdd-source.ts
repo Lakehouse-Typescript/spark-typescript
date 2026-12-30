@@ -250,11 +250,18 @@ function invalidField(row: readonly unknown[], columns: readonly RddColumn[]): n
 
 async function countValidatedRows<Row extends readonly unknown[]>(rows: RDD<Row>, columns: readonly RddColumn[], signal?: AbortSignal) {
   const count = rows.context.task(async (values: AsyncIterable<Row>) => {
+    const task = TaskContext.get();
     let total = 0n;
-    for await (const row of values) {
-      TaskContext.get().signal.throwIfAborted();
-      if (invalidField(row, columns) !== -1) return [{ total, invalid: row }];
+    const isInvalid = (row: Row): boolean => {
+      task.signal.throwIfAborted();
+      if (invalidField(row, columns) !== -1) { return true; }
       total++;
+      return false;
+    };
+    // Older workers only expose the async iterator.
+    const invalid = task._filterRows?.(values, isInvalid);
+    for await (const row of invalid ?? values) {
+      if (invalid || isInvalid(row)) { return [{ total, invalid: row }]; }
     }
     return [{ total }];
   }, validationCaptures(rows, columns));
@@ -451,31 +458,44 @@ async function* partialGroups<Row extends readonly unknown[]>(
         }
       }
     }
-    const groups = new Map<string, PartitionGroup>();
-    for await (const row of values) {
-      TaskContext.get().signal.throwIfAborted();
+    function keyValue(row: Row, slot: number): PartitionValue {
+      const value = row[slot] as PartitionValue;
+      return columns[slot]!.type === 'bigint' && value !== null ? BigInt(value) : value;
+    }
+    const groups = new Map<PartitionValue, PartitionGroup>();
+    const first = plan.keys[0];
+    const task = TaskContext.get();
+    let failure: { invalid: Row } | { fallback: true } | undefined;
+    const accumulate = (row: Row): boolean => {
+      task.signal.throwIfAborted();
       if (invalidField(row, columns) !== -1) {
-        yield { invalid: row };
-        return;
+        failure = { invalid: row };
+        return true;
       }
-      if (plan.filter && accepts(plan.filter, row) !== true) continue;
-      const keys = plan.keys.map(slot => {
-        const value = row[slot] as PartitionValue;
-        return columns[slot]!.type === 'bigint' && value !== null ? BigInt(value) : value;
-      });
-      const key = JSON.stringify(keys, (_, v) => typeof v === 'bigint' ? v.toString() : v);
+      if (plan.filter && accepts(plan.filter, row) !== true) { return false; }
+      // Only composite keys need encoding. For a scalar aggregate the sole group uses null.
+      let keys: PartitionValue[] | undefined;
+      let key: PartitionValue;
+      if (plan.keys.length > 1) {
+        keys = plan.keys.map(slot => keyValue(row, slot));
+        key = JSON.stringify(keys, (_, v) => typeof v === 'bigint' ? v.toString() : v);
+      } else {
+        key = first === undefined ? null : keyValue(row, first);
+      }
       let group = groups.get(key);
       if (!group) {
+        keys ??= first === undefined ? [] : [key];
         group = { keys, states: plan.calls.map(() => ({ count: 0n, total: 0n, low: 0n, high: 0n })) };
         groups.set(key, group);
       }
-      for (const [i, { op, slot, filter, expression }] of plan.calls.entries()) {
+      for (let i = 0; i < plan.calls.length; i++) {
+        const { op, slot, filter, expression } = plan.calls[i]!;
         if (filter && accepts(filter, row) !== true) continue;
         const value = expression ? evaluate(expression, row) :
           slot === null ? 1n : row[slot];
         if (value === undefined) {
-          yield { fallback: true as const };
-          return;
+          failure = { fallback: true };
+          return true;
         }
         if (value === null) continue;
         const state = group.states[i]!;
@@ -485,10 +505,18 @@ async function* partialGroups<Row extends readonly unknown[]>(
         if (state.total < state.low) state.low = state.total;
         if (state.total > state.high) state.high = state.total;
       }
-      if (groups.size >= 4096) {
-        yield* groups.values();
-        groups.clear();
+      return groups.size >= 4096;
+    };
+    // Pause the input while each batch is emitted, including on older workers.
+    const boundaries = task._filterRows?.(values, accumulate);
+    for await (const row of boundaries ?? values) {
+      if (!boundaries && !accumulate(row)) { continue; }
+      if (failure) {
+        yield failure;
+        return;
       }
+      yield* groups.values();
+      groups.clear();
     }
     yield* groups.values();
   }, { ...validationCaptures(rows, columns), plan });

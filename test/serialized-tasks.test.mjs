@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { SparkConf, SparkContext, SparkWorkerServer } from '../dist/index.js';
+import { rddTableProvider } from '../dist/sql.js';
 import { executeTaskWithRetries } from '../dist/execution.js';
 
 class RecordingContext extends SparkContext {
@@ -80,10 +81,33 @@ test('range partitioning samples keys and orders remote partitions', async (t) =
   const [result] = await inTask(() => sample.fn(values(...rows)));
   assert.equal(result.count, rows.length);
   assert.equal(result.sample.length, sample.captures.sampleSizePerPartition);
+  assert.deepEqual(await inTask(task => {
+    Object.defineProperty(task, '_drainRows', { value: undefined });
+    return sample.fn(values(...rows));
+  }), [result]);
   await assert.rejects(inTask(() => sample.fn(values(42))), /key-value pairs/);
   const partitioner = tasks.find(({ captures }) => captures?.rangeBounds !== undefined);
   assert.equal(partitioner.fn(300, 2), 0);
   assert.equal(partitioner.fn(-1, 2), 1);
   await assert.rejects(context.parallelizePairs([42], 1).sortByKey(true, 2, compare).collect(),
     /sampling input must contain key-value pairs/);
+});
+
+test('SQL reductions still run on workers with only async iterators', async t => {
+  const context = new RecordingContext(new SparkConf().setMaster('local[1]'));
+  t.after(() => context.stop());
+  const columns = [{ name: 'k', type: 'integer', nullable: false }];
+  const source = rddTableProvider(context.parallelize([[1], [2], [1]], 1), columns);
+  assert.equal(await source.countRows({}), 3n);
+  const count = context.tasks.find(({ captures }) => captures?.columns).fn;
+  const plan = { keys: [0], calls: [{ op: 'count', slot: null }] };
+  const expected = await collect(source.aggregatePartitions({ columns }, plan));
+  const reduce = context.tasks.find(({ captures }) => captures?.plan).fn;
+  await inTask(async task => {
+    Object.defineProperty(task, '_filterRows', { value: undefined });
+    assert.deepEqual(await count(values([1], [2], [1])), [{ total: 3n }]);
+    assert.deepEqual(await count(values([1], [null], [1])), [{ total: 1n, invalid: [null] }]);
+    assert.deepEqual(await collect(reduce(values([1], [2], [1]))), expected);
+    assert.deepEqual(await collect(reduce(values([1], [null], [1]))), [{ invalid: [null] }]);
+  });
 });

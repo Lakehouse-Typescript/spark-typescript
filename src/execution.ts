@@ -7,6 +7,7 @@ import {
   closeWithoutWaiting,
   deferredRows,
   drainRows,
+  filterRows,
   isPromiseLike,
   rowsOf,
   RowStream,
@@ -340,6 +341,11 @@ export class TaskContext {
   /** @internal Allows serialized partition actions to use the worker's row iterator. */
   _drainRows<T>(values: AsyncIterable<T>, visit: (value: T) => void): Promise<void> {
     return drainRows(values, this.signal, visit);
+  }
+
+  /** @internal Let serialized tasks pause at selected rows without awaiting every input. */
+  _filterRows<T>(values: AsyncIterable<T>, select: (value: T) => boolean): AsyncIterable<T> {
+    return new RowStream(filterRows(rowsOf(values), select, this.signal));
   }
 
   isInterrupted(): boolean {
