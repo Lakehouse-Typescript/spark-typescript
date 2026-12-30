@@ -159,9 +159,37 @@ test('range histograms preserve empty, constant and rounded buckets', async (t) 
   assert.deepEqual(await mapped.histogram([0, 2, 6]), [[0, 2, 6], [1n, 3n]]);
 });
 
+test('automatic histogram edges stay on exact integers across a wide span', async t => {
+  const context = new SparkContext();
+  t.after(() => context.stop());
+  const limit = Number.MAX_SAFE_INTEGER;
+  const step = 4_503_599_627_370_493;
+  const edges = [-limit, -step - 5, -5, step - 5, limit - 10];
+  const range = context.range(-limit, limit - 9, step, 3);
+  for (const rows of [range, context.parallelize(edges, 3)]) {
+    assert.deepEqual(await rows.histogram(4), [edges, [1n, 1n, 1n, 2n]]);
+  }
+  assert.deepEqual(await context.parallelize([1 - limit, 0, limit], 2).histogram(2),
+    [[1 - limit, 0.5, limit], [2n, 1n]]);
+});
+
 function numericCases() {
   const max = Number.MAX_VALUE;
+  const a = 8_000_000_000_000_007;
   return [
+    // Both exact averages are a + 0.2. Rounding the total first gives a - 1.
+    [[a, a, a, a, a + 1], s => assert.equal(s.mean(), a)],
+    [[a - 2, a, a, a + 1, a + 2], s => assert.equal(s.mean(), a)],
+    [[-a, -a, -a, -a, -a - 1], s => assert.equal(s.mean(), -a)],
+    [[max, max, -max, -max, 4 * Number.MIN_VALUE], s => assert.equal(s.mean(), Number.MIN_VALUE)],
+    [[...Array(12).fill(max), ...Array(12).fill(-max)], s => {
+      assert.ok(Math.abs(s.stdev() / max - 1) < 1e-15);
+      assert.equal(s.sampleStdev(), Infinity);
+    }],
+    [[1, NaN], s => {
+      assert.ok(Number.isNaN(s.mean()));
+      assert.ok(Number.isNaN(s.stdev()));
+    }],
     [[0.1, 0.1, 0.1], s => {
       assert.equal(s.mean(), 0.1);
       assert.equal(s.variance(), 0);

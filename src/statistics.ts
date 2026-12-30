@@ -114,6 +114,39 @@ export function numericSummary() {
   return { state, add, merge };
 }
 
+const floatBits = new DataView(new ArrayBuffer(8));
+
+// A finite double is an integer multiple of Number.MIN_VALUE, including subnormals.
+function binaryUnits(value: number): bigint {
+  floatBits.setFloat64(0, Math.abs(value));
+  const bits = floatBits.getBigUint64(0);
+  const exponent = bits >> 52n;
+  const hidden = 1n << 52n;
+  const units = exponent === 0n ? bits : (hidden | (bits & (hidden - 1n))) << (exponent - 1n);
+  return value < 0 ? -units : units;
+}
+
+// Round once after division. Rounding the total first can put the mean
+// outside the input range, even when every observation is a safe integer.
+function compensatedMean({ scaledSum, sumCorrection, sumScale, count }: NumericStats): number {
+  const total = scaledSum + sumCorrection;
+  if (sumScale === 1 && count <= BigInt(Number.MAX_SAFE_INTEGER) &&
+      total - scaledSum === sumCorrection && total - sumCorrection === scaledSum) {
+    return total / Number(count);
+  }
+  const units = (binaryUnits(scaledSum) + binaryUnits(sumCorrection)) * BigInt(sumScale);
+  const magnitude = units < 0n ? -units : units;
+  // Keep 53 significant bits, rounding ties to even at the final spacing.
+  const shift = Math.max(0, (magnitude / count).toString(2).length - 53);
+  const divisor = count << BigInt(shift);
+  let rounded = magnitude / divisor;
+  const twiceRemainder = 2n * (magnitude % divisor);
+  if (twiceRemainder > divisor || (twiceRemainder === divisor && rounded % 2n === 1n)) {
+    rounded++;
+  }
+  return (units < 0n ? -1 : 1) * Number(rounded) * 2 ** (shift - 1074);
+}
+
 /** Count, sum, extrema, mean and variance of numeric values. */
 export class StatCounter {
   readonly #summary = numericSummary();
@@ -162,7 +195,7 @@ export class StatCounter {
     if (typeof other?.count !== 'bigint' || other.count < 0n ||
       typeof other.min !== 'number' || typeof other.max !== 'number' ||
       typeof other.sum !== 'number' || typeof other.sumCorrection !== 'number' ||
-      typeof other.scaledSum !== 'number' || !Number.isFinite(other.sumScale) || other.sumScale < 1 ||
+      typeof other.scaledSum !== 'number' || !Number.isInteger(other.sumScale) || other.sumScale < 1 ||
       typeof other.mean !== 'number' || typeof other.correction !== 'number' ||
       !Number.isFinite(other.scale) || other.scale < 0 || typeof other.squaredDeviations !== 'number') {
       throw new SparkError('TASK_FAILED', 'Invalid partition statistics');
@@ -178,14 +211,11 @@ export class StatCounter {
   max(): number { return this.#state.max; }
   mean(): number {
     if (this.#rangeMean !== undefined) return this.#rangeMean;
-    const { count, scaledSum, sumCorrection, sumScale, min, max } = this.#state;
+    const { count, scaledSum, min, max } = this.#state;
     if (count === 0n) return NaN;
     if (min === max) return min;
     if (!Number.isFinite(scaledSum)) return scaledSum;
-    const corrected = scaledSum + sumCorrection;
-    const n = Number(count);
-    const average = Number.isFinite(corrected) ? corrected / n : scaledSum / n + sumCorrection / n;
-    return average * sumScale;
+    return compensatedMean(this.#state);
   }
   #moment(sample: boolean, root: boolean): number {
     const { count, scale, squaredDeviations } = this.#state;
@@ -193,7 +223,13 @@ export class StatCounter {
     if (divisor <= 0n) return NaN;
     const variance = squaredDeviations / Number(divisor);
     // Take the root before restoring units so a representable deviation stays finite.
-    return root ? Math.sqrt(variance) * scale : variance * scale * scale;
+    if (!root) {
+      return variance * scale * scale;
+    }
+    const deviation = Math.sqrt(variance) * scale;
+    // The population deviation cannot exceed the largest absolute observation.
+    // Restoring units can round it up to Infinity at Number.MAX_VALUE.
+    return sample ? deviation : Math.min(deviation, Math.max(Math.abs(this.min()), Math.abs(this.max())));
   }
   variance(): number { return this.#moment(false, false); }
   sampleVariance(): number { return this.#moment(true, false); }

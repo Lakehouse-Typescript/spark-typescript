@@ -2302,6 +2302,21 @@ function validateHistogramBounds(bounds: readonly number[], generated: boolean):
 
 function histogramBounds(min: number, max: number, buckets: number): number[] {
   const span = max - min;
+  if (Number.isSafeInteger(min) && Number.isSafeInteger(max) &&
+      span * buckets > Number.MAX_SAFE_INTEGER) {
+    // Interpolate before rounding. Even a safe integer edge can move by one
+    // if the span or its product with the bucket index is rounded first.
+    const width = BigInt(max) - BigInt(min);
+    const divisor = BigInt(buckets);
+    let numerator = BigInt(min) * divisor;
+    const bounds = [min];
+    for (let i = 1; i < buckets; i++) {
+      numerator += width;
+      bounds.push(Number(numerator / divisor) + Number(numerator % divisor) / buckets);
+    }
+    bounds.push(max);
+    return bounds;
+  }
   const bounds = Array.from({ length: buckets + 1 }, (_, index) =>
     index === buckets ? max
       : Number.isFinite(span * buckets) ? min + index * span / buckets
