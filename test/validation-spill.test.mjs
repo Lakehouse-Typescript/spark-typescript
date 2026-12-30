@@ -82,6 +82,33 @@ test('DataFrame validates each supported value type', async (t) => {
   await assert.rejects(bigint.collect(), /does not match/);
 });
 
+test('local shuffles reject keys and values that would lose their class on disk', async (t) => {
+  class Sku {
+    #id;
+    constructor(id) { this.#id = id; }
+    get id() { return this.#id; }
+  }
+  class Bytes extends Uint8Array {}
+  const error = { code: 'UNSUPPORTED_OPERATION' };
+  for (const spill of [false, true]) {
+    const conf = new SparkConf().setMaster('local[1]');
+    if (spill) { conf.set('spark.memory.limit', '1k'); }
+    const context = new SparkContext(conf);
+    t.after(() => context.stop());
+    // Serializing these keys as plain objects would collapse both into {}.
+    const keys = context.parallelizePairs([[new Sku(10), 2], [new Sku(20), 3]], 1);
+    await assert.rejects(keys.reduceByKey((a, b) => a + b).collect(), error);
+    await assert.rejects(keys.groupByKey().collect(), error);
+    await assert.rejects(keys.sortByKey().collect(), error);
+    const values = context.parallelizePairs([[1, new Map([['sku', new Sku(10)]])]], 1);
+    await assert.rejects(values.reduceByKey(a => a).collect(), error);
+    await assert.rejects(values.groupByKey().collect(), error);
+    await assert.rejects(values.sortByKey().collect(), error);
+    const plain = context.parallelizePairs([[1, 2]], 1);
+    await assert.rejects(plain.combineByKey(n => new Bytes(n), a => a, a => a).collect(), error);
+  }
+});
+
 test('local shuffle spill reports missing or damaged blocks', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'spark-invalid-spill-'));
   const context = new SparkContext(new SparkConf({ master: 'local[1]' })

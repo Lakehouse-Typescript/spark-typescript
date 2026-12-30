@@ -153,14 +153,19 @@ interface CombinerCopies<C> {
 }
 
 const plainCopies: CombinerCopies<any> = {
-  isolate: copyShuffleValue, publish: copyShuffleValue, spill: (combiner) => combiner,
+  isolate: copyShuffleValue, publish: copyShuffleValue, spill: copyShuffleValue,
 };
 const classCopies: CombinerCopies<any> = {
   isolate: copyLocalAccumulator, publish: copyLocalAccumulator, spill: copyShuffleValue,
 };
 /** For arrays that only this module creates and fills. */
 const listCopies: CombinerCopies<any> = {
-  isolate: copyList, publish: (combiner) => combiner, spill: (combiner) => combiner,
+  isolate: copyList, publish: (combiner) => combiner,
+  spill(values: readonly unknown[]) {
+    // Check the items without retaining a second copy of a large group.
+    for (const value of values) { copyShuffleValue(value); }
+    return values;
+  },
 };
 
 function copyList<T>(values: readonly T[]): T[] {
@@ -574,15 +579,13 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
     reducer: (left: V, right: V) => MaybePromise<V>,
     numPartitions = Math.max(1, this.numPartitions),
   ): PairRDD<K, V> {
-    const createCombiner = this.context.isRemote
-      ? this.context.task((value: V) => value)
-      : (value: V) => value;
-    return this.combineByKey(
-      createCombiner,
-      reducer,
-      reducer,
-      numPartitions,
-    );
+    // Either input may become the next accumulator. A local reducer must
+    // never receive a mutable object owned by the caller or a cached RDD.
+    const isolate = (value: V) => value !== null && typeof value === 'object'
+      ? copyLocalAccumulator(value) : value;
+    const createCombiner = this.context.isRemote ? this.context.task((value: V) => value) : isolate;
+    const mergeValue = this.context.isRemote ? reducer : (left: V, right: V) => reducer(left, isolate(right));
+    return this.combineByKey(createCombiner, mergeValue, reducer, numPartitions);
   }
 
   groupByKey(numPartitions = Math.max(1, this.numPartitions)): PairRDD<K, readonly V[]> {
@@ -762,7 +765,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
                       evaluation.signal.throwIfAborted();
                       targetsBySlice.push(target);
                       yield serializeForSpill(entries.slice(start, start + spillBatchEntryLimit)
-                        .map(({ key, value }): Pair<K, C> => [key, copies.spill(value)]));
+                        .map(({ key, value }): Pair<K, C> => [copyShuffleValue(key), copies.spill(value)]));
                     }
                   }
                 }
@@ -1172,7 +1175,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
                 };
                 await drainRows(rows, evaluation.signal, (pair) => {
                   requireSortPair(pair);
-                  const bytes = estimateSpillEntryBytes(pair[0], pair[1]);
+                  const bytes = sortSpillEntryBytes(pair[0], pair[1]);
                   return chunk.length > 0 && currentBytes + bytes > taskMemoryLimitBytes
                     ? flushChunk().then(() => append(pair, bytes))
                     : append(pair, bytes);
@@ -1877,6 +1880,19 @@ function serializeForSpill(value: unknown): Buffer {
       { cause: error },
     );
   }
+}
+
+/** Check original rows once, before V8 can turn class instances into plain objects. */
+function sortSpillEntryBytes(key: unknown, value: unknown): number {
+  try {
+    copyShuffleValue(key);
+    copyShuffleValue(value);
+  } catch (cause) {
+    throw new SparkError('UNSUPPORTED_OPERATION',
+      'A sortByKey pair cannot be serialized for disk spilling. Use plain objects or supported built-ins.',
+      { cause });
+  }
+  return estimateSpillEntryBytes(key, value);
 }
 
 function* framedSortPairs<K, V>(

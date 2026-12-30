@@ -7,6 +7,45 @@ import test from 'node:test';
 import { ShuffleBlockStore } from '../dist/shuffle-store.js';
 import { SparkConf, SparkContext } from '../dist/index.js';
 
+for (const spill of [false, true]) {
+  test(`reduceByKey isolates mutable inputs ${spill ? 'on disk' : 'in memory'}`, async (t) => {
+    const conf = new SparkConf().setMaster('local[2]');
+    if (spill) { conf.set('spark.memory.limit', '1k'); }
+    const context = new SparkContext(conf);
+    t.after(() => context.stop());
+    const input = [1, 2, 3, 4].map(n => ['a', { values: [n] }]);
+    const original = structuredClone(input);
+    const pairs = context.parallelizePairs(input, 2).cache();
+    const reduced = pairs.reduceByKey((left, right) => {
+      left.values.push(...right.values);
+      return left;
+    }, 1);
+    const reversed = pairs.reduceByKey(async (left, right) => {
+      right.values.unshift(...left.values);
+      return right;
+    }, 1);
+    for (let run = 0; run < 2; run++) {
+      assert.deepEqual(await reduced.collect(), [['a', { values: [1, 2, 3, 4] }]]);
+      assert.deepEqual(await reversed.collect(), [['a', { values: [1, 2, 3, 4] }]]);
+      assert.deepEqual(await pairs.collect(), original);
+      assert.deepEqual(input, original);
+    }
+
+    const grouped = await pairs.groupByKey(1).collectAsMap();
+    assert.deepEqual(grouped.get('a'), original.map(([, value]) => value));
+    grouped.get('a')[0].values.push(99);
+    assert.deepEqual(await pairs.collect(), original);
+
+    // A reducer can convert local class instances to plain values before shuffling.
+    class Amount {
+      constructor(value) { this.value = value; }
+      plus(other) { return { value: this.value + other.value }; }
+    }
+    const amounts = context.parallelizePairs([['a', new Amount(2)], ['a', new Amount(3)]], 1);
+    assert.deepEqual(await amounts.reduceByKey((a, b) => a.plus(b)).collect(), [['a', { value: 5 }]]);
+  });
+}
+
 test('combineByKey spills map-side combiners and removes local files after collection', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'spark-combine-spill-test-'));
   const context = new SparkContext(new SparkConf({
