@@ -114,6 +114,8 @@ export interface RDDOptions<T> {
   readonly remotePlan?: RemoteRDDPlan | RemoteRDDPlanProvider;
   readonly knownPartitionSize?: (partitionId: number) => bigint;
   readonly knownRowCount?: bigint;
+  /** One exact count per partition, without expanding the output rows. */
+  readonly partitionCounts?: () => RDD<bigint>;
 }
 
 export interface SaveAsTextFileOptions<T> {
@@ -138,6 +140,7 @@ export class RDD<T> {
   readonly #lineageDepth: number;
   readonly #knownPartitionSize: ((partitionId: number) => bigint) | undefined;
   readonly #knownRowCount: bigint | undefined;
+  readonly #countPlan: (() => RDD<bigint>) | undefined;
   readonly #cachedPartitions = new Map<number, {
     readonly result: Promise<readonly T[]>;
     readonly signal: AbortSignal;
@@ -172,6 +175,7 @@ export class RDD<T> {
     this.#remotePlan = rddOptions.remotePlan;
     this.#knownPartitionSize = rddOptions.knownPartitionSize;
     this.#knownRowCount = rddOptions.knownRowCount;
+    this.#countPlan = rddOptions.partitionCounts;
     this.#lineageDepth = this.#dependencies.reduce(
       (depth, { rdd }) => Math.max(depth, rdd.#lineageDepth + 1), 0,
     );
@@ -1118,7 +1122,7 @@ export class RDD<T> {
   }
 
   async count(options: { readonly signal?: AbortSignal } = {}): Promise<bigint> {
-    if (this.context.isRemote) {
+    if (this.context.isRemote || this.#canUseCountPlan()) {
       const counts = await this.#collectPartitionCounts(options);
       return counts.reduce((total, count) => total + count, 0n);
     }
@@ -1139,8 +1143,8 @@ export class RDD<T> {
     return counts.reduce((total, count) => total + count, 0n);
   }
 
-  /** Run the same summary on local rows and on the worker that owns a partition. */
-  #summarizePartitions<U>(
+  /** @internal Run the same summary on local rows and on the worker that owns a partition. */
+  protected _summarizePartitions<U>(
     summarize: (visit: PartitionVisitor<T>) => Promise<U>,
     captures: Readonly<Record<string, unknown>> = {},
   ): RDD<U> {
@@ -1171,7 +1175,17 @@ export class RDD<T> {
       ? undefined : this.#untransformedRange();
   }
 
-  #partitionCounts(): RDD<bigint> {
+  #canUseCountPlan(): boolean {
+    return !!this.#countPlan && !this.#shouldCache && !this.#checkpointRequested && !this.isCheckpointed();
+  }
+
+  #partitionCounts(signal?: AbortSignal): RDD<bigint> {
+    if (this.#canUseCountPlan()) {
+      signal?.throwIfAborted();
+      // The summary reads the parent directly, bypassing this.computePartition().
+      this.#hasBeenEvaluated = true;
+      return this.#countPlan!();
+    }
     const range = this.#rangeSource();
     if (range) {
       const { length, numPartitions } = range;
@@ -1181,7 +1195,7 @@ export class RDD<T> {
         return [length * BigInt(id + 1) / BigInt(numPartitions) - start];
       }, { length, numPartitions }));
     }
-    return this.#summarizePartitions(async (visit) => {
+    return this._summarizePartitions(async (visit) => {
       let count = 0n;
       await visit(() => { count += 1n; });
       return count;
@@ -1189,7 +1203,7 @@ export class RDD<T> {
   }
 
   #collectPartitionCounts(options: { readonly signal?: AbortSignal }): Promise<bigint[]> {
-    return this.context.runJob(this.#partitionCounts(),
+    return this.context.runJob(this.#partitionCounts(options.signal),
       (_task, rows) => readPartitionCount(rows), undefined, options);
   }
 
@@ -1205,9 +1219,8 @@ export class RDD<T> {
   ): Promise<PartialResult<BoundedDouble>> {
     let completed = 0;
     let observed = 0n;
-    const summaries = this.#partitionCounts();
     return partialResult(timeoutMs, confidence, () => this.context._runJobWithResults(
-      summaries,
+      this.#partitionCounts(options.signal),
       (_task, values) => readPartitionCount(values),
       (_partitionId, count) => {
         completed++;
@@ -1228,7 +1241,7 @@ export class RDD<T> {
     const keyDescriptor = this.context.isRemote
       ? getRemoteTaskDescriptor(this.context.task(structuralKey))
       : undefined;
-    const summaries = this.#summarizePartitions(async (visit) => {
+    const summaries = this._summarizePartitions(async (visit) => {
       const identities = new Map<unknown, [T, bigint]>();
       const structures = new Map<unknown, [T, bigint]>();
       const entries: [T, bigint][] = [];
@@ -1292,7 +1305,7 @@ export class RDD<T> {
     const descriptor = this.context.isRemote
       ? getRemoteTaskDescriptor(this.context.task(numericSummary))
       : undefined;
-    const partials = await this.#summarizePartitions(async (visit) => {
+    const partials = await this._summarizePartitions(async (visit) => {
       const summary = numericSummary();
       await visit(summary.add);
       return summary.state;
@@ -1305,7 +1318,7 @@ export class RDD<T> {
   async sum(this: RDD<number>, options: { readonly signal?: AbortSignal } = {}): Promise<number> {
     const range = this.#rangeStats(options);
     if (range) return (await range).sum();
-    const partials = await this.#summarizePartitions(async (visit) => {
+    const partials = await this._summarizePartitions(async (visit) => {
       let sum = 0;
       await visit((value) => {
         if (typeof value !== 'number') throw new TypeError('Numeric actions require number values');
@@ -1376,7 +1389,7 @@ export class RDD<T> {
     let bounds: readonly number[];
     if (typeof buckets === 'number') {
       // Automatic bounds only need extrema and a count for constant inputs.
-      const partials = await this.#summarizePartitions(async visit => {
+      const partials = await this._summarizePartitions(async visit => {
         let min = Infinity;
         let max = -Infinity;
         let count = 0n;
@@ -1409,7 +1422,7 @@ export class RDD<T> {
     } else {
       bounds = buckets;
     }
-    const countBuckets = this.#summarizePartitions(async (visit) => {
+    const countBuckets = this._summarizePartitions(async (visit) => {
       const last = bounds.length - 1;
       const counts = Array<bigint>(last).fill(0n);
       const scale = last / (bounds[last]! - bounds[0]!);

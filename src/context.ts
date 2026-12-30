@@ -2037,6 +2037,7 @@ export class SparkContext {
     readonly dependencies: readonly RDDDependency[];
     readonly computePartition: PartitionCompute<readonly [K, V]>;
     readonly partitioner?: Partitioner<K>;
+    readonly partitionCounts?: () => RDD<bigint>;
     readonly remotePlan?: RemoteRDDPlan | RemoteRDDPlanProvider;
   }): PairRDD<K, V> {
     if (!isInternalFactoryToken(token)) {

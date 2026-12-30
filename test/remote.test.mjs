@@ -1003,6 +1003,12 @@ test('remote cogroup and joins shuffle both inputs to reducer workers', async ()
     );
     assert.equal(taskCountAfterCogroup - taskCountBeforeCogroup, 7);
 
+    for (const [method, expected] of [
+      ['join', 2n], ['leftOuterJoin', 3n], ['rightOuterJoin', 3n], ['fullOuterJoin', 4n],
+    ]) {
+      assert.equal(await left[method](right, 2).count(), expected);
+    }
+
     const joined = await left.join(right, 2).collect();
     assert.deepEqual(
       joined.map(([key, [leftValue, rightValue]]) =>

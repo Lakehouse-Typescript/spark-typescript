@@ -266,6 +266,67 @@ test('take(1) stops join expansion after the first pair of a key', async (t) => 
   });
 });
 
+test('join counts use exact group sizes without iterating matches', async t => {
+  await withContext(async context => {
+    const left = context.parallelizePairs([['k', 1], ['l', 2], ['l', 3]], 2);
+    const right = context.parallelizePairs([['k', 'a'], ['r', 'b']], 2);
+    const groups = left.cogroup(right).mapValues(([a, b]) => {
+      if (a.length && b.length) {
+        // Sparse arrays let us verify products above the safe integer limit.
+        a.length = 100_000_001;
+        b.length = 100_000_003;
+      }
+      for (const values of [a, b]) {
+        values[Symbol.iterator] = () => assert.fail('expanded a join during count');
+      }
+      return [a, b];
+    });
+    t.mock.method(left, 'cogroup', () => groups);
+    const matches = 100_000_001n * 100_000_003n;
+    const joined = left.join(right);
+    assert.equal(await joined.count(), matches);
+    assert.throws(() => joined.checkpoint(), /before an RDD is evaluated/);
+    assert.equal(await left.leftOuterJoin(right).count(), matches + 2n);
+    assert.equal(await left.rightOuterJoin(right).count(), matches + 1n);
+    assert.equal(await left.fullOuterJoin(right).count(), matches + 3n);
+    const fresh = left.join(right);
+    const aborted = { signal: AbortSignal.abort() };
+    await assert.rejects(fresh.count(aborted), { name: 'AbortError' });
+    await assert.rejects(fresh.countApprox(5000, 0.95, aborted), { name: 'AbortError' });
+    await assert.rejects(fresh.countApprox(-1), /timeout/);
+    fresh.checkpoint();
+  });
+});
+
+test('count materializes persisted joins and still evaluates transformations', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'spark-join-count-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await withContext(async context => {
+    context.setCheckpointDir(directory);
+    let reads = 0;
+    const left = context.parallelizePairs([[1, 2], [1, 3]], 1).mapValues(value => {
+      reads++;
+      return value;
+    });
+    const right = context.parallelizePairs([[1, 4]], 1);
+    for (const storage of ['cache', 'checkpoint']) {
+      const joined = left.join(right);
+      if (storage === 'cache') { joined.cache(); }
+      else { joined.checkpoint(); }
+      assert.equal(await joined.count(), 2n);
+      if (storage === 'checkpoint') { assert(joined.isCheckpointed()); }
+      const afterCount = reads;
+      assert.deepEqual(await joined.collect(), [[1, [2, 4]], [1, [3, 4]]]);
+      assert.equal(reads, afterCount);
+    }
+    const joined = left.join(right);
+    assert.equal(await joined.filter(([, [v]]) => v === 2).count(), 1n);
+    await assert.rejects(joined.map(() => { throw new Error('bad match'); }).count(), /bad match/);
+    const estimate = await joined.countApprox(5000);
+    assert.equal((await estimate.getFinalValue()).mean, 2);
+  });
+});
+
 test('keyed aggregate, outer joins, cogroup, sorting, and lookup compose', async () => {
   await withContext(async (context) => {
     const left = context.parallelize([['a', 1], ['a', 2], ['b', 3]], 3)

@@ -376,6 +376,14 @@ Local scans stream directly. SQL receives up to 4,096 rows at a time and
 applies filters. Decoder memory also depends on page and row group sizes.
 Use `registerDataFrameAsTable` to query the frame by name.
 
+## Count matches in a keyed join
+
+When two sides have 2,000 rows each for the same key, `left.join(right).count()`
+adds `4_000_000n` for that key. Workers multiply the two group sizes without
+building each pair. Outer joins also count unmatched rows from the sides they
+keep. The shuffle still reads both inputs. Caching or checkpointing the join
+requires writing the joined rows, so those actions still expand the pairs.
+
 ## Range DataFrames
 
 Use `spark.range(end)` or `spark.range(start, end, step, numPartitions)`.

@@ -337,6 +337,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
   #flatMapPairs<U>(
     expand: (pair: Pair<K, V>) => MaybePromise<SyncOrAsyncIterable<Pair<K, U>>>,
     valuesMapper?: (value: V) => MaybePromise<SyncOrAsyncIterable<U>>,
+    partitionCounts?: () => RDD<bigint>,
   ): PairRDD<K, U> {
     const parent = this;
     // Workers can run a join directly, but flatMapValues needs the original user callback.
@@ -346,6 +347,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
     return this.context._createPairRDD(INTERNAL_FACTORY_TOKEN, {
       name: 'MapPartitionsRDD',
       numPartitions: this.numPartitions,
+      ...(partitionCounts && { partitionCounts }),
       ...(this.partitioner === null ? {} : { partitioner: this.partitioner }),
       dependencies: [{ rdd: this as RDD<unknown>, kind: 'narrow' }],
       computePartition: (partitionId, evaluation) => new RowStream(flatMapRows(
@@ -904,6 +906,29 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
     });
   }
 
+  #expandJoin<W, U>(
+    other: PairRDD<K, W>, numPartitions: number, mode: 'inner' | 'left' | 'right' | 'full',
+    expand: (pair: GroupedPair<K, V, W>) => Iterable<Pair<K, U>>,
+  ): PairRDD<K, U> {
+    const groups = this.cogroup(other, numPartitions);
+    // Count on the worker that owns each group. A missing side contributes
+    // one placeholder per unmatched row only when that side is padded.
+    const counts = () => groups._summarizePartitions(async visit => {
+      let count = 0n;
+      await visit(([, [left, right]]) => {
+        if (left.length && right.length) {
+          count += BigInt(left.length) * BigInt(right.length);
+        } else if (left.length && (mode === 'left' || mode === 'full')) {
+          count += BigInt(left.length);
+        } else if (mode === 'right' || mode === 'full') {
+          count += BigInt(right.length);
+        }
+      });
+      return count;
+    }, { mode });
+    return groups.#flatMapPairs(expand, undefined, counts);
+  }
+
   join<W>(
     other: PairRDD<K, W>,
     numPartitions = Math.max(1, this.numPartitions, other.numPartitions),
@@ -917,8 +942,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
         for (const rightValue of right) yield [key, [leftValue, rightValue]];
       }
     };
-    return this.cogroup(other, numPartitions)
-      .#flatMapPairs(taskIfRemote(this.context, expand));
+    return this.#expandJoin(other, numPartitions, 'inner', taskIfRemote(this.context, expand));
   }
 
   cogroup<W>(
@@ -985,8 +1009,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
         }
       }
     };
-    return this.cogroup(other, numPartitions)
-      .#flatMapPairs(taskIfRemote(this.context, expand, { noneValue }));
+    return this.#expandJoin(other, numPartitions, 'left', taskIfRemote(this.context, expand, { noneValue }));
   }
 
   rightOuterJoin<W>(
@@ -1004,8 +1027,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
         }
       }
     };
-    return this.cogroup(other, numPartitions)
-      .#flatMapPairs(taskIfRemote(this.context, expand, { noneValue }));
+    return this.#expandJoin(other, numPartitions, 'right', taskIfRemote(this.context, expand, { noneValue }));
   }
 
   fullOuterJoin<W>(
@@ -1035,8 +1057,7 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
         }
       }
     };
-    return this.cogroup(other, numPartitions)
-      .#flatMapPairs(taskIfRemote(this.context, expand, { noneValue }));
+    return this.#expandJoin(other, numPartitions, 'full', taskIfRemote(this.context, expand, { noneValue }));
   }
 
   subtractByKey<W>(
