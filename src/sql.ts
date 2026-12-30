@@ -159,7 +159,8 @@ export class SparkSession {
     } else {
       session.register('range_input', source);
     }
-    return new DataFrame(this, 'SELECT * FROM range_input', {}, session, source.countRows);
+    return new DataFrame(this, 'SELECT * FROM range_input', {}, session, source.countRows,
+      { kind: 'table', name: 'range_input' });
   }
 
   registerIcebergCatalog(name: string, catalog: IcebergCatalog): this {
@@ -342,7 +343,9 @@ export class SparkSession {
   }
 
   table(name: string): DataFrame {
-    return this.sql(`SELECT * FROM ${quoteIdentifier(name)}`);
+    this._assertActive();
+    return new DataFrame(this, `SELECT * FROM ${quoteIdentifier(name)}`, {}, this.#sqlSession,
+      undefined, { kind: 'table', name });
   }
 
   /** @internal */
@@ -453,7 +456,10 @@ export class SparkSession {
     this.#nextDataFrameTable += 1;
     const source = rddTableProvider(rows, schema);
     this.registerTable(name, source, options);
-    return this.sql(`SELECT * FROM ${quoteIdentifier(name)}`);
+    // Leave restricted reads and explicit SQL limits to the SQL session.
+    const count = this._useProviderCounts ? source.countRows : undefined;
+    return new DataFrame(this, `SELECT * FROM ${quoteIdentifier(name)}`, {}, this.#sqlSession,
+      count, { kind: 'table', name });
   }
 
   async registerDataFrameAsTable(
@@ -472,6 +478,11 @@ export class SparkSession {
   async stop(): Promise<void> {
     if (SparkSession.#active === this) SparkSession.#active = undefined;
     await this.sparkContext.stop();
+  }
+
+  /** @internal */
+  get _useProviderCounts(): boolean {
+    return this.#sqlOptions.access !== 'restricted' && !this.#sqlOptions.limits;
   }
 
   /** @internal */
@@ -561,6 +572,13 @@ export class SparkSessionBuilder {
 
 type FrameSession = SqlSession | ((signal?: AbortSignal) => Promise<SqlSession>);
 
+// Only carry facts about queries constructed by the DataFrame API. Arbitrary
+// SQL retains its subquery boundary, including any embedded LIMIT or FETCH.
+type FrameShape =
+  | { kind: 'table'; name: string }
+  | { kind: 'filtered'; name: string; predicate: string }
+  | { kind: 'ordered' };
+
 // A live source can change between registration and execution. Resolve only the
 // requested fields against the schema of the stream that supplies the batches.
 function frameProjection(current: readonly IcebergColumn[], requested: readonly IcebergColumn[]): number[] {
@@ -585,6 +603,7 @@ export class DataFrame {
   readonly #query: string;
   readonly #options: QueryExecutionOptions;
   readonly #sqlSession: FrameSession;
+  readonly #shape: FrameShape | undefined;
   readonly #sourceCount: ((options: QueryExecutionOptions) => Promise<bigint>) | undefined;
 
   /** @internal */
@@ -594,7 +613,9 @@ export class DataFrame {
     options: QueryExecutionOptions,
     sqlSession: FrameSession = session.sqlSession,
     sourceCount?: (options: QueryExecutionOptions) => Promise<bigint>,
+    shape?: FrameShape,
   ) {
+    this.#shape = shape;
     this.#sourceCount = sourceCount;
     this.session = session;
     this.#query = query;
@@ -630,6 +651,15 @@ export class DataFrame {
 
   filter(condition: string): DataFrame {
     validateExpression('filter', condition);
+    // Only combine simple, unqualified comparisons. SQL still binds the
+    // expressions, validates types and decides whether to push them down.
+    const shape = this.#shape;
+    if (shape && (shape.kind === 'filtered' || shape.kind === 'table' && this.#sourceCount) &&
+        this.session._useProviderCounts && simplePredicate(condition)) {
+      const predicate = shape.kind === 'filtered' ? `${shape.predicate} AND ${condition}` : condition;
+      const filtered = { kind: 'filtered', name: shape.name, predicate } as const;
+      return this.#derive(`SELECT * FROM ${filteredInput(filtered, '_spark_dataframe_source')}`, filtered);
+    }
     return this.#derive(`SELECT * FROM ${this.#source()} WHERE ${condition}`);
   }
 
@@ -641,6 +671,7 @@ export class DataFrame {
     validateExpressions('orderBy', expressions);
     return this.#derive(
       `SELECT * FROM ${this.#source()} ORDER BY ${expressions.join(', ')}`,
+      expressions.every(simpleOrdering) ? { kind: 'ordered' } : undefined,
     );
   }
 
@@ -648,6 +679,9 @@ export class DataFrame {
     if (!Number.isSafeInteger(count) || count < 0) {
       throw invalidArgument('limit() requires a non-negative safe integer');
     }
+    // Keep ORDER BY and its first LIMIT in one plan so the provider can
+    // send just the best rows. A later limit still wraps this entire query.
+    if (this.#shape?.kind === 'ordered') { return this.#derive(`${this.#query}\nLIMIT ${count}`); }
     return this.#derive(`SELECT * FROM ${this.#source()} LIMIT ${count}`);
   }
 
@@ -662,9 +696,7 @@ export class DataFrame {
 
   agg(...expressions: readonly string[]): DataFrame {
     validateExpressions('agg', expressions);
-    return this.#derive(
-      `SELECT ${expressions.join(', ')} FROM ${this.#source()}`,
-    );
+    return this._groupedQuery(expressions.join(', '), '', '_spark_dataframe_source');
   }
 
   async schema(): Promise<readonly Column[]> {
@@ -678,7 +710,10 @@ export class DataFrame {
   }
 
   async collect(): Promise<SqlRow[]> {
-    const stream = await this.#openStream();
+    return this.#collectRows(await this.#openStream());
+  }
+
+  async #collectRows(stream: QueryStream): Promise<SqlRow[]> {
     const iterator = stream.rows[Symbol.asyncIterator]();
     const rows: SqlRow[] = [];
     try {
@@ -696,6 +731,10 @@ export class DataFrame {
 
   async count(): Promise<bigint> {
     if (this.#sourceCount) return this.#sourceCount(this.#readOptions());
+    if (this.#shape?.kind === 'filtered') {
+      const [row] = await this.agg('COUNT(*)').collect();
+      return row![0] as bigint;
+    }
     const stream = await this.#openStream();
     const iterator = stream.rows[Symbol.asyncIterator]();
     let count = 0n;
@@ -722,8 +761,10 @@ export class DataFrame {
       (!Number.isSafeInteger(options.truncate) || options.truncate < 0)) {
       throw invalidArgument('show() truncate must be a non-negative safe integer');
     }
-    const columns = await this.schema();
-    const rows = await this.limit(count).collect();
+    // Read the columns and rows from one snapshot of a live source.
+    const stream = await this.limit(count).#openStream();
+    const columns = stream.columns;
+    const rows = await this.#collectRows(stream);
     const truncate = options.truncate ?? 20;
     const display = (value: unknown): string => {
       const text = formatValue(value);
@@ -764,22 +805,20 @@ export class DataFrame {
   }
 
   /** @internal */
-  get queryText(): string {
-    return this.#query;
+  _groupedQuery(selection: string, grouping: string, alias = '_spark_group_source'): DataFrame {
+    const input = this.#shape?.kind === 'filtered' ? filteredInput(this.#shape, alias) : this.#source(alias);
+    return this.#derive(`SELECT ${selection} FROM ${input}${grouping}`);
   }
 
-  /** @internal */
-  deriveQuery(query: string): DataFrame {
-    return this.#derive(query);
-  }
-
-  #derive(query: string): DataFrame {
+  #derive(query: string, shape?: FrameShape): DataFrame {
     this.session._assertActive();
-    return new DataFrame(this.session, query, this.#options, this.#sqlSession);
+    return new DataFrame(this.session, query, this.#options, this.#sqlSession, undefined, shape);
   }
 
-  #source(): string {
-    return `${subquery(this.#query)} AS ${quoteIdentifier('_spark_dataframe_source')}`;
+  #source(alias = '_spark_dataframe_source'): string {
+    const input = this.#shape?.kind === 'table'
+      ? quoteIdentifier(this.#shape.name) : subquery(this.#query);
+    return `${input} AS ${quoteIdentifier(alias)}`;
   }
 
   /** Read rows lazily and close the query when the consumer stops. */
@@ -873,18 +912,29 @@ export class GroupedDataFrame {
     const grouping = this.#expressions.length === 0
       ? ''
       : ` GROUP BY ${this.#expressions.join(', ')}`;
-    return this.#dataFrame.deriveQuery(
-      `SELECT ${selection} FROM ${subquery(this.#dataFrame.queryText)} ` +
-        `AS ${quoteIdentifier('_spark_group_source')}${grouping}`,
-    );
+    return this.#dataFrame._groupedQuery(selection, grouping);
   }
+}
+
+function simplePredicate(condition: string): boolean {
+  return condition.trim().split(/\s+AND\s+/iu).every(term =>
+    /^(?:true|false|[a-z_]\w*(?:\s*(?:[<>]=?|=)\s*[+-]?\d+|\s+is\s+(?:not\s+)?null))$/iu.test(term));
+}
+
+function simpleOrdering(expression: string): boolean {
+  return /^(?:[a-z_]\w*|`(?:[^`]|``)+`)(?:\s+(?:asc|desc))?(?:\s+nulls\s+(?:first|last))?(?:\s*--[^\n]*)?$/iu
+    .test(expression.trim());
+}
+
+function filteredInput({ name, predicate }: { name: string; predicate: string }, alias: string): string {
+  return `${quoteIdentifier(name)} AS ${quoteIdentifier(alias)} WHERE ${predicate}`;
 }
 
 function validateExpressions(name: string, expressions: readonly string[]): void {
   if (expressions.length === 0) {
     throw invalidArgument(`${name}() requires at least one expression`);
   }
-  for (const expression of expressions) validateExpression(name, expression);
+  for (const expression of expressions) { validateExpression(name, expression); }
 }
 
 function validateExpression(name: string, expression: string): void {

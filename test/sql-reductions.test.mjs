@@ -75,6 +75,12 @@ for (const remote of [false, true]) {
     assert.equal(batches.length, 1);
     assert.equal(batches[0].rowCount, 4);
     assert.deepEqual([0, 1, 2, 3].map(i => batches[0].vectors[1].get(i)), [5, 2, 3, 4]);
+    // A tie at the cutoff spans multiple partitions. Keep the earliest input rows.
+    const [tied] = await Array.fromAsync(source.scan({ columns, partitionTopN: {
+      capacity: 5, keys: [{ slot: 0, direction: -1, nullsFirst: false }],
+    } }));
+    assert.deepEqual(Array.from({ length: tied.rowCount }, (_, i) => tied.vectors[1].get(i)),
+      [0, 1, 5, 2, 3]);
     const spark = new SparkSession(sc);
     spark.registerTable('items', source);
     assert.deepEqual(await spark.sql('SELECT COUNT(*) FROM items').collect(), [[7n]]);
@@ -122,22 +128,27 @@ for (const remote of [false, true]) {
   });
 }
 
-test('SQL counts close invalid input early and preserve source failures', async t => {
+test('SQL counts and Top-N close invalid input early and preserve source failures', async t => {
   const sc = new SparkContext(new SparkConf().setMaster('local[1]').set('spark.task.maxFailures', '1'));
   t.after(() => sc.stop());
   const columns = [schema[0]];
-  let closed = false;
+  const readTop = rows => Array.fromAsync(rddTableProvider(rows, columns).scan({
+    columns, partitionTopN: { capacity: 1, keys: [{ slot: 0, direction: 1, nullsFirst: true }] },
+  }));
+  let closed = 0;
   const invalid = sc.range(0, 1).mapPartitions(async function* () {
     try {
       yield [1];
       yield [null];
       assert.fail('read past the first invalid row');
     } finally {
-      closed = true;
+      closed++;
     }
   });
   await assert.rejects(rddTableProvider(invalid, columns).countRows({}), /column id .* received null/);
-  assert.equal(closed, true);
+  assert.equal(closed, 1);
+  await assert.rejects(readTop(invalid), /column id .* received null/);
+  assert.equal(closed, 2);
 
   const failure = new Error('input failed');
   const failed = sc.range(0, 2).map(id => {
@@ -145,6 +156,7 @@ test('SQL counts close invalid input early and preserve source failures', async 
     return [id];
   });
   await assert.rejects(rddTableProvider(failed, columns).countRows({}), error => error === failure);
+  await assert.rejects(readTop(failed), error => error === failure);
 });
 
 test('partition flushes preserve group order and merge repeated keys', async t => {

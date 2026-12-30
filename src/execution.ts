@@ -9,6 +9,7 @@ import {
   drainRows,
   filterRows,
   isPromiseLike,
+  mapRows,
   rowsOf,
   RowStream,
   taskCheckpoint,
@@ -346,6 +347,22 @@ export class TaskContext {
   /** @internal Let serialized tasks pause at selected rows without awaiting every input. */
   _filterRows<T>(values: AsyncIterable<T>, select: (value: T) => boolean): AsyncIterable<T> {
     return new RowStream(filterRows(rowsOf(values), select, this.signal));
+  }
+
+  /** @internal Map a task's input through the first terminal row, then close the source. */
+  _mapRowsUntil<T, U>(
+    values: AsyncIterable<T>, project: (value: T) => U, last: (value: U) => boolean,
+  ): AsyncIterable<U> {
+    let finished = false;
+    const mapped = mapRows(rowsOf(values), value => {
+      const result = project(value);
+      finished = last(result);
+      return result;
+    });
+    return new RowStream({
+      next: () => finished ? new RowStream(mapped).return() : mapped.next(),
+      return: () => mapped.return?.(),
+    });
   }
 
   isInterrupted(): boolean {

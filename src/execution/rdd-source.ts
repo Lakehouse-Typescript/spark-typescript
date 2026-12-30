@@ -277,8 +277,6 @@ async function countValidatedRows<Row extends readonly unknown[]>(rows: RDD<Row>
 
 interface Candidate<Value> {
   row: readonly Value[];
-  partition: number;
-  position: number;
   valid: boolean;
 }
 
@@ -288,15 +286,25 @@ async function orderedCandidates<Row extends readonly unknown[]>(
 ): Promise<(readonly Row[number][])[]> {
   const { context } = rows;
   const keys = top.keys;
-  const tag = context.task(async function* (partition: number, values: AsyncIterable<Row>) {
-    let position = 0;
-    for await (const row of values) {
-      TaskContext.get().signal.throwIfAborted();
+  const tag = context.task((values: AsyncIterable<Row>) => {
+    const task = TaskContext.get();
+    const project = (row: Row): Candidate<Row[number]> => {
+      task.signal.throwIfAborted();
       const valid = invalidField(row, columns) === -1;
       const projected = valid ? projection.map(slot => row[slot] as Row[number]) : row;
-      yield { row: projected, partition, position: position++, valid };
-      if (!valid) return;
+      return { row: projected, valid };
+    };
+    if (task._mapRowsUntil) {
+      return task._mapRowsUntil(values, project, candidate => !candidate.valid);
     }
+    // Older workers only expose the async iterator.
+    return (async function* () {
+      for await (const row of values) {
+        const candidate = project(row);
+        yield candidate;
+        if (!candidate.valid) { return; }
+      }
+    })();
   }, { ...validationCaptures(rows, columns), projection });
   const compare = context.task((a: Candidate<Row[number]>, b: Candidate<Row[number]>) => {
     if (a.valid !== b.valid) return a.valid ? 1 : -1;
@@ -310,9 +318,10 @@ async function orderedCandidates<Row extends readonly unknown[]>(
         else if (x > y) return direction;
       }
     }
-    return a.partition - b.partition || a.position - b.position;
+    // takeOrdered breaks ties by input order, even across partitions.
+    return 0;
   }, { keys });
-  const candidates = await rows.mapPartitionsWithIndex<Candidate<Row[number]>>(tag)
+  const candidates = await rows.mapPartitions<Candidate<Row[number]>>(tag)
     .takeOrdered(top.capacity, compare, signal ? { signal } : {});
   return candidates.map(({ row, valid }) => {
     if (!valid) validateDataFrameRow(row, columns);

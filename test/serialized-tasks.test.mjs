@@ -103,11 +103,22 @@ test('SQL reductions still run on workers with only async iterators', async t =>
   const plan = { keys: [0], calls: [{ op: 'count', slot: null }] };
   const expected = await collect(source.aggregatePartitions({ columns }, plan));
   const reduce = context.tasks.find(({ captures }) => captures?.plan).fn;
+  await collect(source.scan({ columns, partitionTopN: {
+    capacity: 1, keys: [{ slot: 0, direction: 1, nullsFirst: true }],
+  } }));
+  const top = context.tasks.find(({ captures }) => captures?.projection).fn;
   await inTask(async task => {
     Object.defineProperty(task, '_filterRows', { value: undefined });
+    Object.defineProperty(task, '_mapRowsUntil', { value: undefined });
     assert.deepEqual(await count(values([1], [2], [1])), [{ total: 3n }]);
     assert.deepEqual(await count(values([1], [null], [1])), [{ total: 1n, invalid: [null] }]);
     assert.deepEqual(await collect(reduce(values([1], [2], [1]))), expected);
     assert.deepEqual(await collect(reduce(values([1], [null], [1]))), [{ invalid: [null] }]);
+    assert.deepEqual(await collect(top(values([1], [null], [2]))), [
+      { row: [1], valid: true }, { row: [null], valid: false },
+    ]);
+    assert.deepEqual(await collect(top(values([1], [2]))), [
+      { row: [1], valid: true }, { row: [2], valid: true },
+    ]);
   });
 });

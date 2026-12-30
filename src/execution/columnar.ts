@@ -1,4 +1,4 @@
-import type { PartitionAggregation, PartitionGroup, PartitionTopN } from './partition-plan.js';
+import type { PartitionAggregation, PartitionGroup, PartitionPredicate, PartitionTopN } from './partition-plan.js';
 
 /** A column view. Implementations may read typed buffers or compute values on demand. */
 export interface ColumnVector<Value> {
@@ -79,13 +79,55 @@ export function bigintRangeTotals(start: bigint, step: bigint, count: bigint) {
   return { count, total, low, high };
 }
 
-/** One non-null bigint id column, with metadata-only unfiltered counts. */
+/** Restrict a progression to one contiguous slice, preserving input order. */
+function rangeSlice(
+  start: bigint, step: bigint, count: bigint, width: number, predicate?: PartitionPredicate,
+) {
+  if (!predicate) { return { start, count }; }
+  // Work in ascending order so strict bounds and off-stride values use the
+  // same lower bound search for either sign of the step.
+  const first = step > 0n ? start : start + (count - 1n) * step;
+  const stride = step > 0n ? step : -step;
+  const lowerBound = (value: bigint) => value <= first ? 0n : (value - first - 1n) / stride + 1n;
+  let from = 0n;
+  let to = count;
+  function restrict(filter: PartitionPredicate): boolean {
+    if (filter.kind === 'and') { return restrict(filter.left) && restrict(filter.right); }
+    if (filter.kind === 'literal') {
+      if (!filter.value) { to = 0n; }
+      return true;
+    }
+    if (filter.kind !== 'compare' && filter.kind !== 'null') { return false; }
+    if (!Number.isInteger(filter.slot) || filter.slot < 0 || filter.slot >= width) { return false; }
+    if (filter.kind === 'null') {
+      if (!filter.negated) { to = 0n; }
+      return true;
+    }
+    if (filter.op === '!=') { return false; }
+    const { op, value } = filter;
+    if (op === '>' || op === '>=' || op === '=') {
+      const index = lowerBound(op === '>' ? value + 1n : value);
+      if (index > from) { from = index; }
+    }
+    if (op === '<' || op === '<=' || op === '=') {
+      const index = lowerBound(op === '<' ? value : value + 1n);
+      if (index < to) { to = index; }
+    }
+    return true;
+  }
+  if (!restrict(predicate)) { return; }
+  const offset = step > 0n ? from : count - to;
+  return { start: start + offset * step, count: to > from ? to - from : 0n };
+}
+
+/** One non-null bigint id column, with exact totals for contiguous selections. */
 export function rangeTableProvider(start: bigint, end: bigint, step = 1n) {
   const range = bigintRange(start, end, step);
   const { count } = range;
   return {
     columns: [{ name: 'id', type: 'bigint', nullable: false }] as const,
     supportsPartitionTopN: true as const,
+    supportsPartitionFilter: true as const,
     ...(count <= BigInt(Number.MAX_SAFE_INTEGER) ? { estimatedRows: Number(count) } : {}),
     async countRows({ signal }: { signal?: AbortSignal | undefined }) {
       signal?.throwIfAborted();
@@ -95,15 +137,24 @@ export function rangeTableProvider(start: bigint, end: bigint, step = 1n) {
       { columns, signal }: { columns: readonly unknown[]; signal?: AbortSignal | undefined },
       plan: PartitionAggregation,
     ): AsyncIterable<PartitionGroup> | undefined {
-      if (plan.keys.length || plan.filter || plan.calls.some(call =>
-        call.filter || call.expression || (call.slot !== null &&
+      if (plan.keys.length || plan.calls.some(call =>
+        call.expression || (call.slot !== null &&
           (!Number.isInteger(call.slot) || call.slot < 0 || call.slot >= columns.length)) ||
         (call.slot === null && call.op !== 'count'))) return;
+      const selected = rangeSlice(start, step, count, columns.length, plan.filter);
+      if (!selected) { return; }
+      const slices: { start: bigint; count: bigint }[] = [];
+      for (const call of plan.calls) {
+        const slice = call.filter
+          ? rangeSlice(selected.start, step, selected.count, columns.length, call.filter) : selected;
+        if (!slice) { return; }
+        slices.push(slice);
+      }
       return (async function* () {
         signal?.throwIfAborted();
-        const totals = bigintRangeTotals(start, step, count);
-        yield { keys: [], states: plan.calls.map(call => call.op === 'count'
-          ? { count, total: 0n, low: 0n, high: 0n } : totals) };
+        yield { keys: [], states: slices.map((slice, i) => plan.calls[i]!.op === 'count'
+          ? { count: slice.count, total: 0n, low: 0n, high: 0n }
+          : bigintRangeTotals(slice.start, step, slice.count)) };
       })();
     },
     async *scan({ columns, signal, partitionTopN }: {

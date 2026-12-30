@@ -394,12 +394,18 @@ or signed 64-bit bigint values and the output column `id` contains bigints.
 const ids = spark.range(1_000_000_000)
 const size = await ids.count() // 1000000000n
 const first = await ids.limit(3).collect() // [[0n], [1n], [2n]]
+const last = await ids.orderBy('id DESC').limit(2).collect() // [[999999999n], [999999998n]]
+const tail = await ids.where('id >= 999999990').agg('count(*)', 'sum(id)').collect()
+// [[10n, 9999999945n]]
 const descending = spark.range(10n, 0n, -2n, 4)
 ```
 
 Local ranges use lazy column vectors. An explicit partition count or a
 remote session routes scans through Spark's partition scheduler. Counting
-the original range uses its bounds. Derived frames run their own query.
+the original range uses its bounds. On local vectorized ranges, simple
+integer comparisons joined by `AND` can narrow the bounds for `COUNT`,
+`SUM` and `AVG`. Other predicates fall back to the SQL engine. A direct
+`orderBy('id DESC').limit(n)` can read just the final `n` values.
 
 ## Streaming DataFrames
 

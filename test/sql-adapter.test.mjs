@@ -113,3 +113,44 @@ test('display handles SQL values and unusual provider values', async () => {
   assert.match(output, /\{"a":1\}/);
   assert.match(output, /\[object Object\]/);
 });
+
+test('show reads column names and values from the same live snapshot', async t => {
+  const session = new SparkSession();
+  t.after(() => session.stop());
+  let opens = 0;
+  let closed = 0;
+  const frame = new DataFrame(session, 'SELECT * FROM changing', {}, async () => {
+    const version = ++opens;
+    return {
+      async stream() {
+        return {
+          columns: [{ name: 'snapshot_' + version, type: 'integer' }],
+          rows: (async function* () {
+            try { yield [version]; }
+            finally { closed++; }
+          })(),
+        };
+      },
+    };
+  });
+  assert.match(await frame.show(), /snapshot_1[^]*\| 1 +\|/);
+  assert.match(await frame.show(), /snapshot_2[^]*\| 2 +\|/);
+  assert.equal(opens, 2);
+  assert.equal(closed, 2);
+});
+
+test('RDD counts still validate rows and honor configured SQL limits', async t => {
+  const session = new SparkSession();
+  t.after(() => session.stop());
+  const columns = [{ name: 'id', type: 'integer', nullable: false }];
+  const invalid = session.createDataFrame(session.sparkContext.parallelize([[1], [null]], 2), columns);
+  await assert.rejects(invalid.count(), /does not match/);
+  await assert.rejects(invalid.where('id < 0').count(), /does not match/);
+  for (const name of ['maxScannedRows', 'maxResultRows']) {
+    const limited = new SparkSession(undefined, { access: 'restricted', limits: { [name]: 1 } });
+    t.after(() => limited.stop());
+    const frame = limited.createDataFrame(limited.sparkContext.parallelize([[1], [2]], 1), columns);
+    await assert.rejects(frame.count(), { limitName: name });
+    await assert.rejects(frame.filter('id > 0').count(), { limitName: name });
+  }
+});

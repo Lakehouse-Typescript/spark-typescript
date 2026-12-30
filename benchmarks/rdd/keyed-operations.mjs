@@ -28,12 +28,20 @@ try {
       sc.range(0, rows, 1, 8).map(i => [i % 32, i]),
       [{ name: 'bucket', type: 'integer' }, { name: 'amount', type: 'integer' }],
     ));
+    const frame = spark.createDataFrame(
+      sc.range(0, rows, 1, 4).map(i => [i, (i * 137) % 577]),
+      [{ name: 'id', type: 'integer' }, { name: 'score', type: 'integer' }],
+    );
+    const ids = spark.range(rows);
     jobs.push({
       sparseReduce: () => sparse.reduceByKey(sum, partitions).collectPartitions(),
       sparsePartition: () => sparse.partitionBy(partitions).collectPartitions(),
       denseReduce: () => dense.reduceByKey(sum, 32).collectPartitions(),
       densePartition: () => dense.partitionBy(32).collectPartitions(),
       sort: () => dense.sortByKey(true, 8).collect(),
+      frameCount: () => frame.count(),
+      frameTop: () => frame.orderBy('score DESC').limit(16).collect(),
+      rangeAggregate: () => ids.where('id >= 10').agg('count(*)', 'sum(id)', 'avg(id)').collect(),
       sqlCount: () => spark.sql('SELECT COUNT(*) FROM events').collect(),
       sqlSum: () => spark.sql('SELECT SUM(amount) FROM events').collect(),
       sqlGroup: () => spark.sql(
