@@ -22,7 +22,14 @@ try {
     const inner = hot.join(hot, 1);
     const outer = hot.fullOuterJoin(hot, 1);
     const oneToOne = unique.join(unique, 4);
+    const ids = context.range(0, rows, 1, 4);
+    const product = ids.cartesian(ids);
+    const filtered = ids.filter(i => i % 2 === 0).cartesian(ids.filter(i => i % 3 === 0));
+    const wide = ids.cartesian(context.range(0, keys, 1, 1));
     return {
+      cartesianTake: () => wide.take(1),
+      cartesianCount: () => product.count(),
+      filteredCartesianCount: () => filtered.count(),
       innerTake: () => inner.take(1),
       fullOuterTake: () => outer.take(1),
       innerCount: () => inner.count(),
@@ -33,6 +40,9 @@ try {
   const first = { _tag: 'Some', value: 0 };
   const pairs = BigInt(rows) ** 2n;
   const expected = {
+    cartesianTake: [[0, 0]],
+    cartesianCount: pairs,
+    filteredCartesianCount: BigInt(Math.ceil(rows / 2)) * BigInt(Math.ceil(rows / 3)),
     innerTake: [['hot', [0, 0]]],
     fullOuterTake: [['hot', [first, first]]],
     innerCount: pairs,

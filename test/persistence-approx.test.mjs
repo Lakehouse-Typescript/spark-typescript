@@ -91,6 +91,55 @@ for (const remote of [false, true]) {
     await assert.rejects(values.countByValueApprox(10, NaN), /confidence/);
   });
 
+  test(`cartesian counts preserve partition sizes in ${remote ? 'remote' : 'local'} execution`, async t => {
+    const token = 'cartesian-partition-counts-test';
+    const worker = remote ? await SparkWorkerServer.start({ authToken: token, maxResponseBytes: 8192 }) : undefined;
+    const conf = new SparkConf({ master: remote ? 'remote' : 'local[2]' });
+    if (worker) { conf.setExecutors([worker.url], token); }
+    const context = new SparkContext(conf);
+    t.after(async () => { await context.stop(); await worker?.close(); });
+    const length = 2n ** 65n + 7n;
+    const huge = context.range(5n, 5n - 3n * length, -3n, 3);
+    const pairs = huge.cartesian(context.range(0n, 5n, 1n, 2));
+    const options = { signal: AbortSignal.timeout(5000) };
+    assert.equal(await pairs.count(options), length * 5n);
+    assert.throws(() => pairs.checkpoint(), /before an RDD is evaluated/);
+    assert.throws(() => huge.checkpoint(), /before an RDD is evaluated/);
+    const offsets = pairs.zipWithIndex().mapPartitions(context.task(async function* (rows) {
+      for await (const [, index] of rows) { yield index; break; }
+    }));
+    const expected = [];
+    for (let i = 0n; i < 3n; i++) {
+      const start = length * i / 3n;
+      const size = length * (i + 1n) / 3n - start;
+      expected.push(5n * start, 5n * start + 2n * size);
+    }
+    assert.deepEqual(await offsets.collect({ signal: AbortSignal.timeout(10000) }), expected);
+
+    const left = context.range(0, 7, 1, 3).filter(context.task(i => i >= 3));
+    const right = context.parallelize([1, 2, 3], 2).flatMap(context.task(i => [i, -i]));
+    const filtered = left.cartesian(right);
+    assert.equal(await filtered.count(), 24n);
+    assert.equal((await (await filtered.countApprox(5000)).getFinalValue()).mean, 24);
+    assert.equal(await filtered.cartesian(context.range(0, 2, 1, 1)).count(), 48n);
+    assert.equal(await context.emptyRDD(2).cartesian(right).count(), 0n);
+    assert.equal(await left.cartesian(context.emptyRDD()).count(), 0n);
+    const probe = context.range(0, 2, 1, 1).map(context.task(i => {
+      if (i) { throw new Error('unused left tail'); }
+      return i;
+    }));
+    assert.equal(await probe.cartesian(context.emptyRDD(1)).count(), 0n);
+    assert.equal(await context.emptyRDD(1).cartesian(probe).count(), 0n);
+    const single = context.range(0, 1, 1, 1);
+    assert.equal(await single.cartesian(probe).cartesian(context.emptyRDD(1)).count(), 0n);
+    assert.equal(await probe.cartesian(single).cartesian(context.emptyRDD(1)).count(), 0n);
+    assert.equal(await context.range(0, 5, 1, 1).filter(context.task(i => i % 2 === 0))
+      .cartesian(right).count(), 18n);
+    const fresh = left.cartesian(right);
+    await assert.rejects(fresh.count({ signal: AbortSignal.abort() }), { name: 'AbortError' });
+    fresh.checkpoint();
+  });
+
   test(`range counts and indexes use bigint boundaries in ${remote ? 'remote' : 'local'} execution`, async t => {
     const token = 'range-operations-loopback-test';
     const worker = remote ? await SparkWorkerServer.start({ authToken: token }) : undefined;

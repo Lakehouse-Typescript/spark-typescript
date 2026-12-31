@@ -327,6 +327,35 @@ test('count materializes persisted joins and still evaluates transformations', a
   });
 });
 
+test('cartesian counts materialize persisted output and evaluate downstream callbacks', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'spark-cartesian-count-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await withContext(async context => {
+    context.setCheckpointDir(directory);
+    let reads = 0;
+    const left = context.range(0, 3, 1, 2).map(i => { reads++; return i; });
+    const right = context.parallelize(['a', 'b'], 1);
+    for (const storage of ['cache', 'checkpoint']) {
+      const pairs = left.cartesian(right);
+      if (storage === 'cache') { pairs.cache(); }
+      else { pairs.checkpoint(); }
+      assert.equal(await pairs.count(), 6n);
+      if (storage === 'checkpoint') { assert(pairs.isCheckpointed()); }
+      const afterCount = reads;
+      assert.deepEqual(await pairs.collect(), [[0, 'a'], [0, 'b'], [1, 'a'], [1, 'b'], [2, 'a'], [2, 'b']]);
+      assert.equal(reads, afterCount);
+    }
+    const pairs = left.cartesian(right);
+    assert.equal(await pairs.filter(([a]) => a > 0).count(), 4n);
+    await assert.rejects(pairs.map(() => { throw new Error('bad pair'); }).count(), /bad pair/);
+    left.cache();
+    assert.equal(await pairs.count(), 6n);
+    const afterCount = reads;
+    assert.deepEqual(await left.collect(), [0, 1, 2]);
+    assert.equal(reads, afterCount);
+  });
+});
+
 test('keyed aggregate, outer joins, cogroup, sorting, and lookup compose', async () => {
   await withContext(async (context) => {
     const left = context.parallelize([['a', 1], ['a', 2], ['b', 3]], 3)

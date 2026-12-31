@@ -97,6 +97,10 @@ type PartitionReduction<T> = {
   readonly value?: T;
 };
 
+// Normally emit one exact count per partition. A nested cartesian may need
+// the first contribution separately before it can decide to read the rest.
+type PartitionCountPlan = (splitFirst: boolean) => RDD<bigint>;
+
 /** @internal */
 export type PartitionCompute<T> = (
   partitionId: number,
@@ -114,8 +118,7 @@ export interface RDDOptions<T> {
   readonly remotePlan?: RemoteRDDPlan | RemoteRDDPlanProvider;
   readonly knownPartitionSize?: (partitionId: number) => bigint;
   readonly knownRowCount?: bigint;
-  /** One exact count per partition, without expanding the output rows. */
-  readonly partitionCounts?: () => RDD<bigint>;
+  readonly partitionCounts?: PartitionCountPlan;
 }
 
 export interface SaveAsTextFileOptions<T> {
@@ -140,7 +143,7 @@ export class RDD<T> {
   readonly #lineageDepth: number;
   readonly #knownPartitionSize: ((partitionId: number) => bigint) | undefined;
   readonly #knownRowCount: bigint | undefined;
-  readonly #countPlan: (() => RDD<bigint>) | undefined;
+  readonly #countPlan: PartitionCountPlan | undefined;
   readonly #cachedPartitions = new Map<number, {
     readonly result: Promise<readonly T[]>;
     readonly signal: AbortSignal;
@@ -626,16 +629,20 @@ export class RDD<T> {
       (partitionId, evaluation) => new RowStream(deferredRows(async () => {
         const leftPartition = Math.floor(partitionId / right.numPartitions);
         const rightPartition = partitionId % right.numPartitions;
-        if (left.numPartitions === 1) {
+        // Full reads share one in-flight scan. For take(), pull only the rows
+        // needed and share the right partition once a group finishes.
+        const shared: { rows?: readonly U[] } = left.numPartitions === 1 ? {} :
+          await evaluation.getOrCreate(rightPartitionKeys[rightPartition], async () =>
+            evaluation.hasRecordLimit ? {} : {
+              rows: await collectAsync(right.computePartition(rightPartition, evaluation), evaluation.signal),
+            });
+        const rightRows = shared.rows;
+        if (!rightRows) {
           return cartesianRows(left._rows(leftPartition, evaluation),
-            deferredRows(() => right._rows(rightPartition, evaluation)), evaluation.signal);
+            deferredRows(() => right._rows(rightPartition, evaluation)), evaluation.signal,
+            rows => { shared.rows = rows; });
         }
-        // Several left partitions can reuse the same materialized right partition.
-        const rightRows = await evaluation.getOrCreate(
-          rightPartitionKeys[rightPartition],
-          () => collectAsync(right.computePartition(rightPartition, evaluation), evaluation.signal),
-        );
-        if (rightRows.length === 0) return emptyRows();
+        if (rightRows.length === 0) { return emptyRows(); }
         return flatMapRows(
           left._rows(leftPartition, evaluation),
           (leftValue) => new RowStream(generatedRows(
@@ -648,7 +655,34 @@ export class RDD<T> {
       })),
       undefined,
       remotePlan,
+      left.#knownRowCount === undefined || right.#knownRowCount === undefined
+        ? undefined : left.#knownRowCount * right.#knownRowCount,
+      splitFirst => left.#cartesianCounts(right, splitFirst),
     );
+  }
+
+  #cartesianCounts<U>(other: RDD<U>, splitFirst: boolean): RDD<bigint> {
+    // Keep the original partition grid. Filtering zero weights lets an empty
+    // partition stop the other input just as it does when producing pairs.
+    const nonempty = this.context.task((count: bigint) => count > 0n);
+    const streamLeft = this.numPartitions === 1 || this.context.isRemote;
+    const left = this.#partitionCounts(undefined, streamLeft).filter(nonempty);
+    const right = other.#partitionCounts(undefined, splitFirst).filter(nonempty);
+    return left.cartesian(right).mapPartitions(this.context.task(async function* (
+      sizes: AsyncIterable<readonly [bigint, bigint]>,
+    ) {
+      let first = splitFirst;
+      let count = 0n;
+      for await (const [a, b] of sizes) {
+        if (first) {
+          first = false;
+          yield a * b;
+        } else {
+          count += a * b;
+        }
+      }
+      yield count;
+    }, { splitFirst }));
   }
 
   zipPartitions<U, V>(
@@ -706,7 +740,7 @@ export class RDD<T> {
         const knownSize = parent.#knownPartitionSize;
         const counts = knownSize !== undefined && !parent.isCheckpointed()
           ? ids.map(knownSize)
-          : parent.context.isRemote
+          : parent.context.isRemote || parent.#canUseCountPlan()
             ? await evaluation.runPartitions(parent.#partitionCounts(),
               (_id, values) => readPartitionCount(values), ids)
             : await evaluation.runPartitions(parent,
@@ -1179,12 +1213,12 @@ export class RDD<T> {
     return !!this.#countPlan && !this.#shouldCache && !this.#checkpointRequested && !this.isCheckpointed();
   }
 
-  #partitionCounts(signal?: AbortSignal): RDD<bigint> {
+  #partitionCounts(signal?: AbortSignal, splitFirst = false): RDD<bigint> {
     if (this.#canUseCountPlan()) {
       signal?.throwIfAborted();
       // The summary reads the parent directly, bypassing this.computePartition().
       this.#hasBeenEvaluated = true;
-      return this.#countPlan!();
+      return this.#countPlan!(splitFirst);
     }
     const range = this.#rangeSource();
     if (range) {
@@ -1195,6 +1229,7 @@ export class RDD<T> {
         return [length * BigInt(id + 1) / BigInt(numPartitions) - start];
       }, { length, numPartitions }));
     }
+    if (splitFirst) { return this.mapPartitions(this.context.task(streamPartitionCounts)); }
     return this._summarizePartitions(async (visit) => {
       let count = 0n;
       await visit(() => { count += 1n; });
@@ -2164,6 +2199,7 @@ export class RDD<T> {
     kinds?: readonly DependencyKind[],
     remotePlan?: RemoteRDDPlan | RemoteRDDPlanProvider,
     knownRowCount?: bigint,
+    partitionCounts?: PartitionCountPlan,
   ): RDD<U> {
     const resolvedRemotePlan = this.context.isRemote && remotePlan === undefined
       ? createCoordinatorPlanProvider(numPartitions, computePartition)
@@ -2180,6 +2216,7 @@ export class RDD<T> {
       computePartition,
       ...(resolvedRemotePlan === undefined ? {} : { remotePlan: resolvedRemotePlan }),
       ...(knownRowCount === undefined ? {} : { knownRowCount }),
+      ...(partitionCounts && { partitionCounts }),
     });
   }
 
@@ -2382,6 +2419,22 @@ async function readPartitionCount(rows: AsyncIterable<bigint>): Promise<bigint> 
     throw new SparkError('TASK_FAILED', 'Received an invalid partition row count');
   }
   return count;
+}
+
+// A streaming cartesian reads one left row before opening the right side.
+// Yield its weight first so an empty right partition can skip the entire tail.
+async function* streamPartitionCounts(values: AsyncIterable<unknown>): AsyncGenerator<bigint> {
+  const iterator = values[Symbol.asyncIterator]();
+  if ((await iterator.next()).done) { return; }
+  yield 1n;
+  const task = TaskContext.get();
+  let rest = 0n;
+  if (task._drainRows) {
+    await task._drainRows(values, () => { rest++; });
+  } else {
+    while (!(await iterator.next()).done) { rest++; }
+  }
+  if (rest) { yield rest; }
 }
 
 async function countRows(values: AsyncIterable<unknown>, signal: AbortSignal): Promise<bigint> {

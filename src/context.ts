@@ -1365,6 +1365,7 @@ export class SparkContext {
     const evaluation = new EvaluationContext(this, jobId, signal, {
       parallelism: this.#maxTaskConcurrency,
       maxFailures: this.#maxTaskFailures,
+      hasRecordLimit: maxRecords !== undefined,
       ...(this.isRemote ? {} : { taskTimeoutMs: this.#taskTimeoutMs }),
       scheduler: this.#taskScheduler,
       stageForRDD: createStageResolver(plan),

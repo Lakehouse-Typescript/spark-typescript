@@ -384,6 +384,11 @@ building each pair. Outer joins also count unmatched rows from the sides they
 keep. The shuffle still reads both inputs. Caching or checkpointing the join
 requires writing the joined rows, so those actions still expand the pairs.
 
+For a Cartesian product, `left.cartesian(right).count()` multiplies the input
+partition sizes. Two ranges of one million rows each give `1_000_000_000_000n`
+without building the pairs. Filters on either input still run. A filter on
+the product itself needs to evaluate the pairs.
+
 ## Range DataFrames
 
 Use `spark.range(end)` or `spark.range(start, end, step, numPartitions)`.

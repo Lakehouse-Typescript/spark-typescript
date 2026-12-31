@@ -418,6 +418,8 @@ export class EvaluationContext {
   readonly sparkContext: SparkContext;
   readonly signal: AbortSignal;
   readonly jobId: number;
+  /** A bounded action may close a partition before its last row. */
+  readonly hasRecordLimit: boolean;
   readonly #parallelism: number;
   readonly #maxFailures: number;
   readonly #taskTimeoutMs: number;
@@ -435,6 +437,7 @@ export class EvaluationContext {
     options: {
       readonly parallelism: number;
       readonly maxFailures: number;
+      readonly hasRecordLimit?: boolean;
       readonly stageForRDD?: (rddId: number) => number | undefined;
       readonly onTaskFailure: (error: unknown) => void;
       readonly scheduler?: TaskScheduler;
@@ -444,6 +447,7 @@ export class EvaluationContext {
     this.sparkContext = sparkContext;
     this.jobId = jobId;
     this.signal = signal;
+    this.hasRecordLimit = options.hasRecordLimit ?? false;
     this.#parallelism = options.parallelism;
     this.#maxFailures = options.maxFailures;
     this.#taskTimeoutMs = options.taskTimeoutMs ?? 0;

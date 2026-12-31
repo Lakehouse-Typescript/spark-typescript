@@ -376,6 +376,7 @@ export function cartesianRows<T, U>(
   left: RowIterator<T>,
   right: RowIterator<U>,
   signal: AbortSignal,
+  onComplete?: (rows: readonly U[]) => void,
 ): RowIterator<readonly [T, U]> {
   let first = true;
   const saved: U[] = [];
@@ -384,8 +385,16 @@ export function cartesianRows<T, U>(
     return finishedStep;
   };
   const outer: RowIterator<T> = {
-    // An empty right partition makes the rest of the left input redundant.
-    next: () => first || saved.length > 0 ? left.next() : stop(),
+    next() {
+      if (first) { return left.next(); }
+      // Only reaching the next group proves the right input was exhausted.
+      // A partial read, failure or cancellation must never publish a prefix.
+      if (onComplete) {
+        onComplete(saved);
+        onComplete = undefined;
+      }
+      return saved.length > 0 ? left.next() : stop();
+    },
     return: () => left.return?.(),
   };
   return flatMapRows(outer, value => {

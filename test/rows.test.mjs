@@ -310,6 +310,47 @@ test('cartesian streams the first pair and replays the right rows for later grou
   assert.equal(reads, 3);
 });
 
+test('bounded cartesian reads stop before an unused right tail with multiple left partitions', async t => {
+  const context = new SparkContext(new SparkConf().setMaster('local[2]').set('spark.task.maxFailures', '1'));
+  t.after(() => context.stop());
+  const left = context.range(0, 8, 1, 4);
+  let reads = 0;
+  let closed = 0;
+  const right = context.range(0, 1, 1, 1).mapPartitions(async function* () {
+    try {
+      for (const value of ['a', 'b', 'c']) {
+        reads++;
+        yield value;
+      }
+      throw new Error('unused tail');
+    } finally { closed++; }
+  });
+  const pairs = left.cartesian(right);
+  assert.deepEqual(await pairs.first(), [0, 'a']);
+  assert.equal(reads, 1);
+  assert.equal(closed, 1);
+  assert.deepEqual(await pairs.filter(([, v]) => v !== 'a').take(2), [[0, 'b'], [0, 'c']]);
+  assert.equal(reads, 4);
+  assert.equal(closed, 2);
+  assert.deepEqual(await context.emptyRDD(3).cartesian(right).take(1), []);
+  assert.equal(reads, 4);
+  await assert.rejects(pairs.take(4), /unused tail/);
+  assert.equal(closed, 3);
+});
+
+test('cartesian reuses right rows across left partitions on full reads', async t => {
+  const context = new SparkContext(new SparkConf().setMaster('local[2]'));
+  t.after(() => context.stop());
+  let reads = 0;
+  const right = context.range(0, 3, 1, 1).map(value => { reads++; return value; });
+  const pairs = context.range(0, 3, 1, 3).cartesian(right);
+  const expected = [0, 1, 2].flatMap(a => [0, 1, 2].map(b => [a, b]));
+  assert.deepEqual(await pairs.collect(), expected);
+  assert.equal(reads, 3);
+  assert.deepEqual(await pairs.take(10), expected);
+  assert.equal(reads, 6);
+});
+
 test('partition inputs close even when the output iterator fails to close', async (t) => {
   const context = new SparkContext(new SparkConf().setMaster('local[1]'));
   t.after(() => context.stop());
