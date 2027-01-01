@@ -1,5 +1,7 @@
 # Job metrics
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 `SparkContext.withJobMetrics` captures job IDs and completed snapshots for RDD actions while preserving each action's existing result value. The example uses a `SparkContext` named `spark`.
 
 ```typescript

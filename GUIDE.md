@@ -1,6 +1,6 @@
 # Spark TypeScript — DataFrame and SQL examples
 
-[Project and setup](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [Features](FEATURES.md)
 
 ## Choose a reader
 
@@ -518,7 +518,7 @@ sequence as an explicit stop.
 
 Import `isSparkError` from `spark-typescript` or `spark-typescript/errors`.
 `isSparkError(error, 'TASK_FAILED')` narrows `error.code` to `'TASK_FAILED'`.
-Pass several values to match any of them, or just `error` to match the class.
+Pass `error` alone to match the class. Pass several values to match any one of them.
 
 ## Development
 

@@ -1,5 +1,7 @@
 # spark-typescript
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Build partitioned data pipelines in TypeScript with an API inspired by Apache
 Spark. The runtime begins with Spark Core's resilient distributed dataset
 (RDD) model: transformations build lazy lineage, and actions evaluate data by

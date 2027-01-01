@@ -1,5 +1,7 @@
 # Spark TypeScript documentation
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The [usage guide](guide.md) contains examples for local and remote execution.
 
 ## Run pipelines
