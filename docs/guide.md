@@ -124,7 +124,7 @@ standard deviation. On an untransformed number range, `stats()` and
 `sum()` use the range bounds and step. The sum rounds once, when the
 integer total is converted to a number. It is independent of partition
 count. The usual count job still runs, so caches and checkpoints are
-populated. A plain uncached range needs no row scan.
+populated. Spark computes the size of a plain uncached range directly from its bounds.
 
 For other numeric RDDs, `stats()` scans the rows once. The mean tracks
 rounding corrections, while `sum()` follows partition addition order.
@@ -152,8 +152,8 @@ partitioning function.
 With the built-in hash partitioner, `lookup(key)` reads one output partition
 and checks key equality within it. A shuffle may still need all input
 partitions. For repeated lookups, cache the partitioned RDD and call
-`count()` once to fill the cache. RDDs with custom partitioners or no
-partitioner scan all partitions.
+`count()` once to fill the cache. RDDs with a custom partitioner or an unset partitioner
+scan all partitions.
 
 ## Iceberg RDDs
 
@@ -246,7 +246,7 @@ console.log(await sizes.sum());
 
 For HDFS, use the same authority on both sides and register
 `hdfsFileSystem(hdfs, Path)` with the client for each process. Configure every
-executor before enabling the option. Missing readers fail the task explicitly.
+executor before enabling the option. Each task checks for a configured reader and reports a task error if it needs one.
 
 The driver lists files and checks checkpoint completion markers. Workers stream
 text lines and checkpoint partitions, and load each whole text or binary file
@@ -310,7 +310,7 @@ on each writer with `s3FileSystem(client, bucket, { maxPartMiB: 64 })`.
 The range is 8 through 1,024 MiB. Budget memory for each concurrent writer,
 including a temporary copy while assembling a part. The driver publishes winning
 attempts with server-side copies, using multipart copies for large objects.
-Workers abort unfinished uploads on task failure. Configure storage lifecycle cleanup for
+Workers abort unfinished uploads when a task ends with an error. Configure storage lifecycle cleanup for
 uploads left by process crashes. HDFS streams to open files, moves winning
 parts into a private directory, and renames it into place.
 
@@ -560,8 +560,8 @@ Call `groupBy().agg('COUNT(*) AS total')` for a global aggregate.
 Use `registerTable(name, provider)` to query a `spark-sql` table provider,
 including one created by `icebergSource()`, directly from the session.
 Use `sqlOptions()` on the builder to configure SQL limits for a session,
-such as `{ limits: { maxWorkingMemoryBytes: 1024 ** 3 } }`. Settings that start
-with `spark.sql.` have no effect in this session and cause a warning.
+such as `{ limits: { maxWorkingMemoryBytes: 1024 ** 3 } }`. This session
+ignores `spark.sql.` settings and lists them in a warning.
 Spark-compatible SQL behavior follows the Spark 4.1.3 reference suite
 used by [`spark-sql`](https://github.com/Lakehouse-Typescript/spark-sql).
 
@@ -681,7 +681,7 @@ points re-export the clients maintained by `spark-sql`.
 - Track successful task updates with `SparkContext.longAccumulator()` and
   `doubleAccumulator()`.
 - Share read-only task data with `SparkContext.broadcast()` and release it with
-  `destroy()` when it is no longer needed.
+  `destroy()` after the last use.
 - Use asynchronous callbacks when a task needs asynchronous I/O.
 
 ## Apache Spark compatibility
