@@ -2,7 +2,7 @@
 
 Process data in parallel on your machine or on remote executors. In Node.js, use Spark-style RDDs to transform partitioned data or DataFrames to read Iceberg, Delta Lake, Parquet and Kafka.
 
-Node.js 22.15+ · [`spark-typescript` on npm](https://www.npmjs.com/package/spark-typescript) · [Quick start](#quick-start) · [Next step](#read-a-table-from-two-engines) · [Features](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/FEATURES.md) · [DataFrame and SQL examples](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`spark-typescript` on npm](https://www.npmjs.com/package/spark-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#read-a-table-from-two-engines) · [Features](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/FEATURES.md) · [DataFrame and SQL examples](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -49,3 +49,15 @@ The word count uses `spark-typescript` alone. For files and tables, start with `
 Use the [Delta and Iceberg example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/delta-spark-iceberg.md) to select the European order with Spark and read both order IDs through an Iceberg mirror. The filter belongs to the query and leaves both source rows available.
 
 [Iceberg catalogs](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/GUIDE.md#iceberg-catalogs) · [Delta Lake](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/GUIDE.md#delta-dataframes) · [Streaming](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/GUIDE.md#streaming-dataframes) · [SQL over RDD partitions](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/GUIDE.md#sql-over-rdd-partitions) · [Documentation](https://github.com/Lakehouse-Typescript/spark-typescript/blob/main/docs/index.md)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command imports `SparkConf` from the archive and prints its name.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+(cd "$app" && node --input-type=module -e "import { SparkConf } from 'spark-typescript'; console.log(SparkConf.name)")
+```

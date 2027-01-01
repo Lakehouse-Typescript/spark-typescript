@@ -58,6 +58,13 @@ const broadcastValue: readonly number[] = broadcast.value;
 // @ts-expect-error Broadcast instances are created by SparkContext.
 new Broadcast(0, [1, 2, 3], () => undefined);
 const numbers: RDD<number> = context.parallelize([1, 2, 3]);
+const mixed = context.parallelize([1, 'two', null]);
+const onlyNumbers: RDD<number> = mixed.filter((value) => typeof value === 'number');
+const asyncFiltered: RDD<number | string | null> = mixed.filter(async (value) => value !== null);
+const optionalPairs = context.parallelizePairs<string, number | null>([['a', 1], ['b', null]]);
+const presentPairs = optionalPairs.filter((pair): pair is readonly [string, number] => pair[1] !== null);
+const sums: PairRDD<string, number> = presentPairs.filter(([, n]) => n > 0).reduceByKey((a, b) => a + b);
+void [onlyNumbers, asyncFiltered, sums];
 const threadedNumbers: RDD<number> = numbers.mapInWorkers((value) => value * 2);
 void threadedNumbers;
 const initialPairs: PairRDD<string, number> = context.parallelizePairs([

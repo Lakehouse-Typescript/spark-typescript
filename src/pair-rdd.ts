@@ -195,6 +195,10 @@ export class PairRDD<K, V> extends RDD<Pair<K, V>> {
   }
 
   // Preserve pair operations for transformations that keep the element type.
+  override filter<S extends Pair<K, V>>(
+    predicate: (value: Pair<K, V>) => value is S,
+  ): PairRDD<S[0], S[1]> & RDD<S>;
+  override filter(predicate: (value: Pair<K, V>) => MaybePromise<boolean>): PairRDD<K, V>;
   override filter(predicate: (value: Pair<K, V>) => MaybePromise<boolean>): PairRDD<K, V> {
     return this.#asPairs(super.filter(predicate), true);
   }

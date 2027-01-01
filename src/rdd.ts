@@ -264,6 +264,8 @@ export class RDD<T> {
     );
   }
 
+  filter<S extends T>(predicate: (value: T) => value is S): RDD<S>;
+  filter(predicate: (value: T) => MaybePromise<boolean>): RDD<T>;
   filter(predicate: (value: T) => MaybePromise<boolean>): RDD<T> {
     const parent = this;
     return this.derive('MapPartitionsRDD', this.numPartitions, [this],
